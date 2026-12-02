@@ -110,6 +110,7 @@ fi
 
 echo "=== [6/7] Building self-contained ${SETUP_EXE} ==="
 "$WINDRES" -I "$ROOT_DIR/src/installer" -I "$ROOT_DIR/src/common" \
+  "-DVER_SETUP_FILENAME_STR=\\\"${SETUP_EXE}\\\"" \
   "$ROOT_DIR/src/installer/installer.rc" -O coff -o "$BUILD_DIR/installer_res.o"
 
 "$CXX" "${COMMON_CXXFLAGS[@]}" \
