@@ -6,6 +6,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <string>
+#include <vector>
 
 namespace synccrest {
 
@@ -530,6 +531,194 @@ inline std::wstring BuildTransferTagText(bool showSpeed, bool showEta, double by
         return L"ETA " + eta;
     }
     return L"";
+}
+
+inline std::vector<std::wstring> CollapseRedundantUncRoots(
+    const std::vector<std::wstring> &paths) {
+    std::vector<std::wstring> unique;
+    unique.reserve(paths.size());
+    for (const auto &raw : paths) {
+        std::wstring norm = NormalizeUncPath(raw);
+        if (norm.size() < 5 || norm[0] != L'\\' || norm[1] != L'\\') {
+            continue;
+        }
+        bool dup = false;
+        for (const auto &existing : unique) {
+            if (EqualsInsensitive(existing, norm)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            unique.push_back(std::move(norm));
+        }
+    }
+
+    std::stable_sort(unique.begin(), unique.end(),
+                     [](const std::wstring &a, const std::wstring &b) {
+                         return a.size() < b.size();
+                     });
+
+    std::vector<std::wstring> out;
+    out.reserve(unique.size());
+    for (const auto &candidate : unique) {
+        bool covered = false;
+        for (const auto &kept : out) {
+            if (IsUncPathUnderPrefix(candidate, kept)) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) {
+            out.push_back(candidate);
+        }
+    }
+    return out;
+}
+
+inline bool ShouldIgnoreWatchFileName(const std::wstring &relPath) {
+    if (relPath.empty()) {
+        return false;
+    }
+    size_t slash = relPath.find_last_of(L"\\/");
+    std::wstring name = (slash == std::wstring::npos) ? relPath : relPath.substr(slash + 1);
+    if (name.empty()) {
+        return false;
+    }
+    if (name.size() >= 2 && name[0] == L'~' && name[1] == L'$') {
+        return true;
+    }
+
+    std::wstring lower;
+    lower.reserve(name.size());
+    for (wchar_t ch : name) {
+        lower.push_back(static_cast<wchar_t>(std::towlower(ch)));
+    }
+
+    if (lower == L"desktop.ini" || lower == L"thumbs.db") {
+        return true;
+    }
+
+    auto hasSuffix = [&](const wchar_t *suffix, size_t suffixLen) {
+        return lower.size() >= suffixLen &&
+               lower.compare(lower.size() - suffixLen, suffixLen, suffix) == 0;
+    };
+    if (hasSuffix(L".tmp", 4) || hasSuffix(L".part", 5) || hasSuffix(L".crdownload", 11)) {
+        return true;
+    }
+    return false;
+}
+
+inline bool ParseSlowLinkLatencyMs(const std::wstring &rawValue, int &outLatencyMs) {
+    if (rawValue.empty()) {
+        return false;
+    }
+    std::wstring lower;
+    lower.reserve(rawValue.size());
+    for (wchar_t ch : rawValue) {
+        lower.push_back(static_cast<wchar_t>(std::towlower(ch)));
+    }
+
+    const std::wstring key = L"latency";
+    size_t pos = 0;
+    while ((pos = lower.find(key, pos)) != std::wstring::npos) {
+        bool leftOk = (pos == 0) ||
+                      (!std::iswalnum(lower[pos - 1]) && lower[pos - 1] != L'_');
+        size_t after = pos + key.size();
+        if (leftOk) {
+            while (after < lower.size() && std::iswspace(lower[after])) {
+                ++after;
+            }
+            if (after < lower.size() && lower[after] == L'=') {
+                ++after;
+                while (after < lower.size() && std::iswspace(lower[after])) {
+                    ++after;
+                }
+                if (after < lower.size() && std::iswdigit(lower[after])) {
+                    long long val = 0;
+                    while (after < lower.size() && std::iswdigit(lower[after])) {
+                        val = val * 10 + (lower[after] - L'0');
+                        if (val > 600000LL) {
+                            val = 600000LL;
+                        }
+                        ++after;
+                    }
+                    if (val >= 1) {
+                        outLatencyMs = static_cast<int>(val);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        pos += key.size();
+    }
+    return false;
+}
+
+inline std::wstring FormatSlowLinkLatencyValue(int latencyMs) {
+    int clamped = (std::max)(1, latencyMs);
+    return L"Latency=" + std::to_wstring(clamped);
+}
+
+inline std::wstring FormatSmbRttStatus(const std::wstring &host, bool reachable, double rttMs) {
+    if (host.empty()) {
+        return L"No SMB share host detected";
+    }
+    if (!reachable) {
+        return host + L": Unreachable (timeout)";
+    }
+    double clamped = (std::isfinite(rttMs) && rttMs >= 0.0) ? rttMs : 0.0;
+    long long ms = static_cast<long long>(std::llround(clamped));
+    const wchar_t *tier = L"High Latency / Relay";
+    if (clamped < 15.0) {
+        tier = L"LAN / Direct";
+    } else if (clamped <= 35.0) {
+        tier = L"Fast / Online";
+    } else if (clamped <= 90.0) {
+        tier = L"VPN / Slow-Link";
+    }
+
+    wchar_t buf[256]{};
+    const size_t cap = sizeof(buf) / sizeof(buf[0]);
+    std::swprintf(buf, cap, L"%ls: %lld ms (%ls)", host.c_str(), ms, tier);
+    return buf;
+}
+
+inline std::wstring FormatSyncErrorFriendly(uint32_t err) {
+    if (err == 0u) {
+        return L"";
+    }
+    switch (err) {
+        case 0x80070005u:
+        case 5u:
+            return L"Access denied (0x80070005)";
+        case 0x80070057u:
+        case 87u:
+            return L"Invalid sync parameter (0x80070057)";
+        case 0x80070035u:
+        case 53u:
+            return L"Network path not found (0x80070035)";
+        case 0x800704CFu:
+        case 1231u:
+            return L"Network unreachable (0x800704CF)";
+        case 0x80070020u:
+        case 32u:
+            return L"File in use by another app (0x80070020)";
+        case 0x800710FEu:
+        case 4350u:
+            return L"Share currently offline (0x800710FE)";
+        case 0x800704C7u:
+        case 1223u:
+        case 0x80004004u:
+            return L"Sync cancelled (0x800704C7)";
+        default: {
+            wchar_t buf[64]{};
+            const size_t cap = sizeof(buf) / sizeof(buf[0]);
+            std::swprintf(buf, cap, L"Error 0x%08X", static_cast<unsigned>(err));
+            return buf;
+        }
+    }
 }
 
 }  // namespace synccrest

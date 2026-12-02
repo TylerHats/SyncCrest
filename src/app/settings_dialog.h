@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <string>
+#include <vector>
 
 #include "settings.h"
 
@@ -12,8 +13,11 @@ constexpr UINT WM_APP_SETTINGS_RESET_POS = WM_APP + 202;
 constexpr UINT WM_APP_SETTINGS_CLOSED = WM_APP + 203;
 
 HWND OpenSettingsDialog(HWND ownerWidget, const AppSettings &currentSettings,
-                        const std::wstring &detectedSharesText);
+                        const std::wstring &detectedSharesText,
+                        const std::vector<std::wstring> &detectedHosts,
+                        bool demoMode = false);
 
-void UpdateSettingsDialogSharesInfo(HWND settingsHwnd, const std::wstring &detectedSharesText);
+void UpdateSettingsDialogSharesInfo(HWND settingsHwnd, const std::wstring &detectedSharesText,
+                                    const std::vector<std::wstring> &detectedHosts);
 
 }  // namespace synccrest

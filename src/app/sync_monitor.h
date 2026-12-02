@@ -65,11 +65,13 @@ struct SyncSnapshot {
     bool hasCompletedSync = false;
     SYSTEMTIME lastSyncTime{};
     DWORD lastSyncError = 0;
+    std::wstring lastSyncErrorText;
 
     std::wstring statusText = L"Checking...";
     std::wstring tooltipText = L"SyncCrest";
     std::wstring detectedSharesText = L"Auto-detecting...";
     std::wstring currentSyncFile;
+    std::vector<std::wstring> detectedHosts;
     std::vector<std::wstring> targetPaths;
     std::vector<PendingFileItem> pendingItems;
 };
@@ -87,6 +89,7 @@ public:
 
     void UpdateSettings(const AppSettings &settings);
     void TriggerManualSync();
+    void TriggerTargetedUploadNow();
     void ResolveConflicts(const std::vector<std::wstring> &paths, int policy);
     void SetPaused(bool paused);
     bool IsPaused() const;
@@ -99,13 +102,18 @@ private:
 
     static DWORD WINAPI PollThreadProc(LPVOID param);
     static DWORD WINAPI SyncThreadProc(LPVOID param);
+    static DWORD WINAPI WatchThreadProc(LPVOID param);
 
     void RunPollLoop();
     void RunSyncLoop();
+    void RunWatchLoop();
     void PostUpdate();
+    void RefreshSyncCenterTimeLocked();
     void OnComEventWake(bool networkOrReconnect, LPCWSTR conflictPathAdded = nullptr,
                         LPCWSTR conflictPathRemoved = nullptr, int conflictSyncState = 0);
+    void OnComSyncEnd(HRESULT hrResult);
     void OnComSyncProgress(int completed, int total, LPCWSTR currentFile);
+    void OnLocalFileTouched(LPCWSTR path);
 
     HWND notifyHwnd_ = nullptr;
     mutable CRITICAL_SECTION cs_{};
@@ -115,15 +123,22 @@ private:
     TransferRateEstimator rateEstimator_;
     std::vector<EventConflictEntry> eventConflicts_;
     std::vector<PendingResolveJob> resolveQueue_;
+    std::vector<std::wstring> watchRoots_;
+    std::vector<std::wstring> pendingEditPaths_;
+    std::vector<std::wstring> targetedUploadPaths_;
 
     HANDLE stopEvent_ = nullptr;
     HANDLE pollWakeEvent_ = nullptr;
     HANDLE syncWakeEvent_ = nullptr;
+    HANDLE watchReconfigEvent_ = nullptr;
     HANDLE pollThread_ = nullptr;
     HANDLE syncThread_ = nullptr;
+    HANDLE watchThread_ = nullptr;
 
     volatile LONG syncRequested_ = 0;
     volatile LONG manualRequested_ = 0;
+    volatile LONG targetedUploadRequested_ = 0;
+    volatile LONG forceImmediateUpload_ = 0;
     volatile LONG syncRunning_ = 0;
     volatile LONG manualSyncRunning_ = 0;
     volatile LONG paused_ = 0;
@@ -133,6 +148,10 @@ private:
     volatile LONG comItemsTotal_ = 0;
     ULONGLONG syncStartTick_ = 0;
     ULONGLONG lastProgressWakeTick_ = 0;
+    ULONGLONG lastLocalEditTick_ = 0;
+    ULONGLONG lastUploadAttemptTick_ = 0;
+    ULONGLONG lastDownloadSyncEndTick_ = 0;
+    ULONGLONG uploadBackoffMs_ = 0;
     ULONGLONG lastProbeTick_ = 0;
     bool lastProbeReachable_ = false;
     bool hasProbeResult_ = false;
@@ -144,6 +163,8 @@ private:
     ULONGLONG lastAutoSyncTick_ = 0;
 };
 
+bool MeasureSmbPort445Rtt(const std::wstring &host, DWORD timeoutMs, double &outRttMs);
+std::wstring FormatTimestampCompact(const SYSTEMTIME &localTime);
 bool QueryOneShotStatusJson(const AppSettings &settings, std::string &outJson);
 
 }  // namespace synccrest

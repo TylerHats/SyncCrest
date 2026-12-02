@@ -241,6 +241,78 @@ static void TestConflictSubtypesAndSafety() {
     assert(IsConflictSafeForKeepLatest(1) == false);
 }
 
+static void TestCollapseRedundantUncRoots() {
+    std::vector<std::wstring> in1 = {
+        L"\\\\srv\\share\\Users\\Alice\\Docs\\",
+        L"//SRV/Share/users/alice",
+        L"\\\\srv\\share\\Users\\Alice2",
+        L"  \\\\srv\\share\\Users\\Alice\\Desktop  ",
+        L"C:\\not\\unc\\ignored",
+    };
+    auto out1 = CollapseRedundantUncRoots(in1);
+    assert(out1.size() == 2);
+    assert(EqualsInsensitive(out1[0], L"\\\\srv\\share\\Users\\Alice"));
+    assert(EqualsInsensitive(out1[1], L"\\\\srv\\share\\Users\\Alice2"));
+
+    std::vector<std::wstring> in2 = {
+        L"\\\\srv\\share\\Users\\Alice",
+        L"\\\\srv\\share",
+        L"\\\\SRV\\SHARE\\",
+    };
+    auto out2 = CollapseRedundantUncRoots(in2);
+    assert(out2.size() == 1);
+    assert(EqualsInsensitive(out2[0], L"\\\\srv\\share"));
+}
+
+static void TestWatchFilterAndPolicyHelpers() {
+    assert(ShouldIgnoreWatchFileName(L"Docs\\~$Quarterly.xlsx"));
+    assert(ShouldIgnoreWatchFileName(L"~$Report.docx"));
+    assert(ShouldIgnoreWatchFileName(L"sub\\save123.TMP"));
+    assert(ShouldIgnoreWatchFileName(L"download.part"));
+    assert(ShouldIgnoreWatchFileName(L"installer.crdownload"));
+    assert(ShouldIgnoreWatchFileName(L"Desktop\\DESKTOP.INI"));
+    assert(ShouldIgnoreWatchFileName(L"Photos\\Thumbs.db"));
+    assert(!ShouldIgnoreWatchFileName(L"Docs\\Quarterly.xlsx"));
+    assert(!ShouldIgnoreWatchFileName(L"temp.txt"));
+
+    int lat = 0;
+    assert(ParseSlowLinkLatencyMs(L"Latency=1", lat) && lat == 1);
+    assert(ParseSlowLinkLatencyMs(L"Throughput=3000, latency = 150", lat) && lat == 150);
+    assert(ParseSlowLinkLatencyMs(L"LATENCY=80, Throughput=1000", lat) && lat == 80);
+    assert(!ParseSlowLinkLatencyMs(L"Throughput=3000", lat));
+    assert(!ParseSlowLinkLatencyMs(L"MyLatency=45", lat));
+    assert(!ParseSlowLinkLatencyMs(L"Latency=0", lat));
+    assert(!ParseSlowLinkLatencyMs(L"Latency=-5", lat));
+
+    assert(FormatSlowLinkLatencyValue(1) == L"Latency=1");
+    assert(FormatSlowLinkLatencyValue(150) == L"Latency=150");
+    assert(FormatSlowLinkLatencyValue(0) == L"Latency=1");
+}
+
+static void TestRttAndSyncErrorFormatting() {
+    assert(FormatSmbRttStatus(L"", false, 0.0) == L"No SMB share host detected");
+    assert(FormatSmbRttStatus(L"100.64.0.10", false, 0.0) ==
+           L"100.64.0.10: Unreachable (timeout)");
+    assert(FormatSmbRttStatus(L"100.64.0.10", true, 3.4) ==
+           L"100.64.0.10: 3 ms (LAN / Direct)");
+    assert(FormatSmbRttStatus(L"100.64.0.10", true, 22.6) ==
+           L"100.64.0.10: 23 ms (Fast / Online)");
+    assert(FormatSmbRttStatus(L"100.64.0.10", true, 64.2) ==
+           L"100.64.0.10: 64 ms (VPN / Slow-Link)");
+    assert(FormatSmbRttStatus(L"100.64.0.10", true, 142.8) ==
+           L"100.64.0.10: 143 ms (High Latency / Relay)");
+
+    assert(FormatSyncErrorFriendly(0u).empty());
+    assert(FormatSyncErrorFriendly(0x80070005u) == L"Access denied (0x80070005)");
+    assert(FormatSyncErrorFriendly(0x80070057u) == L"Invalid sync parameter (0x80070057)");
+    assert(FormatSyncErrorFriendly(0x80070035u) == L"Network path not found (0x80070035)");
+    assert(FormatSyncErrorFriendly(0x800704CFu) == L"Network unreachable (0x800704CF)");
+    assert(FormatSyncErrorFriendly(0x80070020u) == L"File in use by another app (0x80070020)");
+    assert(FormatSyncErrorFriendly(0x800710FEu) == L"Share currently offline (0x800710FE)");
+    assert(FormatSyncErrorFriendly(0x800704C7u) == L"Sync cancelled (0x800704C7)");
+    assert(FormatSyncErrorFriendly(0x80070002u) == L"Error 0x80070002");
+}
+
 int main() {
     TestPathHelpers();
     TestCscDisabledAndNoShares();
@@ -250,6 +322,9 @@ int main() {
     TestPausedAndConflictCues();
     TestTransferRateAndDynamicEta();
     TestConflictSubtypesAndSafety();
+    TestCollapseRedundantUncRoots();
+    TestWatchFilterAndPolicyHelpers();
+    TestRttAndSyncErrorFormatting();
     std::cout << "All sync_logic unit tests passed!" << std::endl;
     return 0;
 }

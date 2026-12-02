@@ -78,6 +78,9 @@
       <presentation id="POL_SyncBehavior">
         <checkBox refId="ELEM_SyncOnStartup" defaultChecked="true">Sync automatically at startup / logon</checkBox>
         <checkBox refId="ELEM_SyncOnReconnect" defaultChecked="true">Sync automatically on VPN / server reconnect</checkBox>
+        <checkBox refId="ELEM_InstantUploadOnEdit" defaultChecked="true">Auto-upload local edits after debounce</checkBox>
+        <decimalTextBox refId="ELEM_UploadDebounceSeconds" defaultValue="3">Upload debounce seconds (1-30):</decimalTextBox>
+        <checkBox refId="ELEM_UseSyncCenterForManualSync" defaultChecked="true">Route Sync Now through Windows Sync Center</checkBox>
         <checkBox refId="ELEM_ShutdownGuard" defaultChecked="true">Block/warn before shutdown when uploads are pending</checkBox>
         <checkBox refId="ELEM_ShowNotifications" defaultChecked="true">Show tray notifications</checkBox>
       </presentation>

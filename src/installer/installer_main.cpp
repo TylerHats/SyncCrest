@@ -22,6 +22,7 @@
 
 #include "../common/app_info.h"
 #include "../common/csc_helper.h"
+#include "../common/netcache_policy.h"
 #include "../common/theme_helper.h"
 
 namespace synccrest {
@@ -71,6 +72,16 @@ struct InstallOptions {
     OptValue<std::wstring> monitoredPath;
     OptValue<int> pollSeconds;      // 2..60
     OptValue<int> conflictPolicy;   // 0=Log, 1=Latest, 2=Local, 3=Remote, 4=KeepAll
+    OptValue<bool> instantUploadOnEdit;
+    OptValue<int> uploadDebounceSeconds;  // 1..30
+    OptValue<bool> useSyncCenterForManualSync;
+
+    // Optional Windows NetCache machine-wide CSC policy overrides
+    OptValue<int> cscSlowLinkMode;   // 0=Default, 1=AlwaysOffline, 2=Custom, 3=Disabled
+    OptValue<int> cscSlowLinkMs;     // 1..5000
+    OptValue<int> cscBgSyncMode;     // 0=Default, 1=Custom
+    OptValue<int> cscBgSyncMin;      // 1..1440
+    OptValue<bool> cscAllowMetered;
 };
 
 struct InstallResult {
@@ -204,35 +215,59 @@ void ApplyCliDefaultsToRegistry(const InstallOptions &opts) {
                   opts.scalePercent.set || opts.lockPosition.set || opts.shutdownGuard.set ||
                   opts.showNotifications.set || opts.showTransferSpeed.set ||
                   opts.showTransferEta.set || opts.monitoredPath.set ||
-                  opts.pollSeconds.set || opts.conflictPolicy.set;
-    if (!anySet) {
-        return;
+                  opts.pollSeconds.set || opts.conflictPolicy.set ||
+                  opts.instantUploadOnEdit.set || opts.uploadDebounceSeconds.set ||
+                  opts.useSyncCenterForManualSync.set;
+    if (anySet) {
+        auto writeToKey = [&](HKEY root, REGSAM extraFlags) {
+            HKEY hKey = nullptr;
+            if (RegCreateKeyExW(root, REG_SETTINGS_KEY, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                                KEY_WRITE | extraFlags, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+                if (opts.displayMode.set) WriteRegDword(hKey, L"DisplayMode", static_cast<DWORD>(opts.displayMode.value));
+                if (opts.bgStyle.set) WriteRegDword(hKey, L"BgStyle", static_cast<DWORD>(opts.bgStyle.value));
+                if (opts.bgOpacity.set) WriteRegDword(hKey, L"BgOpacity", static_cast<DWORD>(opts.bgOpacity.value));
+                if (opts.scalePercent.set) WriteRegDword(hKey, L"ScalePercent", static_cast<DWORD>(opts.scalePercent.value));
+                if (opts.lockPosition.set) WriteRegDword(hKey, L"LockPosition", opts.lockPosition.value ? 1u : 0u);
+                if (opts.shutdownGuard.set) WriteRegDword(hKey, L"ShutdownGuard", opts.shutdownGuard.value ? 1u : 0u);
+                if (opts.showNotifications.set) WriteRegDword(hKey, L"ShowNotifications", opts.showNotifications.value ? 1u : 0u);
+                if (opts.showTransferSpeed.set) WriteRegDword(hKey, L"ShowTransferSpeed", opts.showTransferSpeed.value ? 1u : 0u);
+                if (opts.showTransferEta.set) WriteRegDword(hKey, L"ShowTransferEta", opts.showTransferEta.value ? 1u : 0u);
+                if (opts.monitoredPath.set) WriteRegStr(hKey, L"MonitoredPath", opts.monitoredPath.value);
+                if (opts.pollSeconds.set) WriteRegDword(hKey, L"PollSeconds", static_cast<DWORD>(opts.pollSeconds.value));
+                if (opts.conflictPolicy.set) WriteRegDword(hKey, L"ConflictPolicy", static_cast<DWORD>(opts.conflictPolicy.value));
+                if (opts.instantUploadOnEdit.set) WriteRegDword(hKey, L"InstantUploadOnEdit", opts.instantUploadOnEdit.value ? 1u : 0u);
+                if (opts.uploadDebounceSeconds.set) WriteRegDword(hKey, L"UploadDebounceSeconds", static_cast<DWORD>(opts.uploadDebounceSeconds.value));
+                if (opts.useSyncCenterForManualSync.set) WriteRegDword(hKey, L"UseSyncCenterForManualSync", opts.useSyncCenterForManualSync.value ? 1u : 0u);
+                RegCloseKey(hKey);
+            }
+        };
+
+        // Write enterprise/machine defaults under HKLM only unless /USERPREFS is explicitly passed
+        writeToKey(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY);
+        if (opts.writeUserPrefs) {
+            writeToKey(HKEY_CURRENT_USER, 0);
+        }
     }
 
-    auto writeToKey = [&](HKEY root, REGSAM extraFlags) {
-        HKEY hKey = nullptr;
-        if (RegCreateKeyExW(root, REG_SETTINGS_KEY, 0, nullptr, REG_OPTION_NON_VOLATILE,
-                            KEY_WRITE | extraFlags, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-            if (opts.displayMode.set) WriteRegDword(hKey, L"DisplayMode", static_cast<DWORD>(opts.displayMode.value));
-            if (opts.bgStyle.set) WriteRegDword(hKey, L"BgStyle", static_cast<DWORD>(opts.bgStyle.value));
-            if (opts.bgOpacity.set) WriteRegDword(hKey, L"BgOpacity", static_cast<DWORD>(opts.bgOpacity.value));
-            if (opts.scalePercent.set) WriteRegDword(hKey, L"ScalePercent", static_cast<DWORD>(opts.scalePercent.value));
-            if (opts.lockPosition.set) WriteRegDword(hKey, L"LockPosition", opts.lockPosition.value ? 1u : 0u);
-            if (opts.shutdownGuard.set) WriteRegDword(hKey, L"ShutdownGuard", opts.shutdownGuard.value ? 1u : 0u);
-            if (opts.showNotifications.set) WriteRegDword(hKey, L"ShowNotifications", opts.showNotifications.value ? 1u : 0u);
-            if (opts.showTransferSpeed.set) WriteRegDword(hKey, L"ShowTransferSpeed", opts.showTransferSpeed.value ? 1u : 0u);
-            if (opts.showTransferEta.set) WriteRegDword(hKey, L"ShowTransferEta", opts.showTransferEta.value ? 1u : 0u);
-            if (opts.monitoredPath.set) WriteRegStr(hKey, L"MonitoredPath", opts.monitoredPath.value);
-            if (opts.pollSeconds.set) WriteRegDword(hKey, L"PollSeconds", static_cast<DWORD>(opts.pollSeconds.value));
-            if (opts.conflictPolicy.set) WriteRegDword(hKey, L"ConflictPolicy", static_cast<DWORD>(opts.conflictPolicy.value));
-            RegCloseKey(hKey);
+    if (opts.cscSlowLinkMode.set || opts.cscBgSyncMode.set || opts.cscAllowMetered.set) {
+        NetCachePolicyState pol = ReadNetCachePolicy();
+        if (opts.cscSlowLinkMode.set) {
+            pol.slowLinkMode = opts.cscSlowLinkMode.value;
+            if (opts.cscSlowLinkMs.set) {
+                pol.slowLinkLatencyMs = opts.cscSlowLinkMs.value;
+            }
         }
-    };
-
-    // Write enterprise/machine defaults under HKLM only unless /USERPREFS is explicitly passed
-    writeToKey(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY);
-    if (opts.writeUserPrefs) {
-        writeToKey(HKEY_CURRENT_USER, 0);
+        if (opts.cscBgSyncMode.set) {
+            pol.bgSyncMode = opts.cscBgSyncMode.value;
+            if (opts.cscBgSyncMin.set) {
+                pol.bgSyncIntervalMin = opts.cscBgSyncMin.value;
+            }
+        }
+        if (opts.cscAllowMetered.set) {
+            pol.allowMeteredSync = opts.cscAllowMetered.value;
+        }
+        DWORD unusedErr = ERROR_SUCCESS;
+        ApplyNetCachePolicy(pol, unusedErr);
     }
 }
 
@@ -936,6 +971,51 @@ void ParseInstallerArgs(InstallOptions &opts) {
             else if (_wcsicmp(v, L"LOCAL") == 0) opts.conflictPolicy = {true, 2};
             else if (_wcsicmp(v, L"REMOTE") == 0) opts.conflictPolicy = {true, 3};
             else if (_wcsicmp(v, L"KEEPALL") == 0) opts.conflictPolicy = {true, 4};
+        } else if (_wcsnicmp(a, L"/INSTANT-UPLOAD=", 16) == 0) {
+            bool b = true;
+            if (ParseOnOffValue(a + 16, b)) opts.instantUploadOnEdit = {true, b};
+        } else if (_wcsnicmp(a, L"/UPLOAD-DEBOUNCE=", 17) == 0) {
+            int val = _wtoi(a + 17);
+            if (val >= 1) opts.uploadDebounceSeconds = {true, (std::max)(1, (std::min)(30, val))};
+        } else if (_wcsnicmp(a, L"/SYNC-CENTER-MANUAL=", 20) == 0) {
+            bool b = true;
+            if (ParseOnOffValue(a + 20, b)) opts.useSyncCenterForManualSync = {true, b};
+        } else if (_wcsnicmp(a, L"/CSC-SLOWLINK=", 14) == 0) {
+            LPCWSTR v = a + 14;
+            if (_wcsicmp(v, L"DEFAULT") == 0) {
+                opts.cscSlowLinkMode = {true, SLOWLINK_DEFAULT};
+            } else if (_wcsicmp(v, L"ALWAYS-OFFLINE") == 0) {
+                opts.cscSlowLinkMode = {true, SLOWLINK_ALWAYS_OFFLINE};
+            } else if (_wcsicmp(v, L"DISABLED") == 0) {
+                opts.cscSlowLinkMode = {true, SLOWLINK_DISABLED};
+            } else {
+                wchar_t *endPtr = nullptr;
+                long ms = wcstol(v, &endPtr, 10);
+                if (endPtr && *endPtr == L'\0' && ms >= 1 && ms <= 5000) {
+                    opts.cscSlowLinkMode = {true, (ms == 1) ? SLOWLINK_ALWAYS_OFFLINE : SLOWLINK_CUSTOM};
+                    opts.cscSlowLinkMs = {true, static_cast<int>(ms)};
+                }
+            }
+        } else if (_wcsnicmp(a, L"/CSC-BGSYNC=", 12) == 0) {
+            LPCWSTR v = a + 12;
+            if (_wcsicmp(v, L"DEFAULT") == 0) {
+                opts.cscBgSyncMode = {true, BGSYNC_DEFAULT};
+            } else {
+                wchar_t *endPtr = nullptr;
+                long minVal = wcstol(v, &endPtr, 10);
+                if (endPtr && *endPtr == L'\0' && minVal >= 1 && minVal <= 1440) {
+                    opts.cscBgSyncMode = {true, BGSYNC_CUSTOM};
+                    opts.cscBgSyncMin = {true, static_cast<int>(minVal)};
+                }
+            }
+        } else if (_wcsnicmp(a, L"/CSC-METERED=", 13) == 0) {
+            LPCWSTR v = a + 13;
+            bool b = false;
+            if (_wcsicmp(v, L"ALLOW") == 0 || (ParseOnOffValue(v, b) && b)) {
+                opts.cscAllowMetered = {true, true};
+            } else if (_wcsicmp(v, L"DEFAULT") == 0 || (ParseOnOffValue(v, b) && !b)) {
+                opts.cscAllowMetered = {true, false};
+            }
         }
     }
     LocalFree(argv);

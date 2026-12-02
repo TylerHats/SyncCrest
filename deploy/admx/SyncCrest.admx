@@ -153,6 +153,15 @@
           <trueValue><decimal value="1" /></trueValue>
           <falseValue><decimal value="0" /></falseValue>
         </boolean>
+        <boolean id="ELEM_InstantUploadOnEdit" valueName="InstantUploadOnEdit">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+        <decimal id="ELEM_UploadDebounceSeconds" valueName="UploadDebounceSeconds" minValue="1" maxValue="30" />
+        <boolean id="ELEM_UseSyncCenterForManualSync" valueName="UseSyncCenterForManualSync">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
         <boolean id="ELEM_ShutdownGuard" valueName="ShutdownGuard">
           <trueValue><decimal value="1" /></trueValue>
           <falseValue><decimal value="0" /></falseValue>

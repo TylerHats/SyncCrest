@@ -132,10 +132,18 @@ std::wstring BuildSummaryText(const SyncSnapshot &snap) {
 
     std::wstring lastSync = L"Pending";
     if (snap.hasCompletedSync) {
-        wchar_t tb[48]{};
-        GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_NOSECONDS, &snap.lastSyncTime, nullptr, tb,
-                       ARRAYSIZE(tb));
-        lastSync = tb;
+        lastSync = FormatTimestampCompact(snap.lastSyncTime);
+    }
+
+    std::wstring errStr;
+    if (snap.lastSyncError != 0 &&
+        snap.lastSyncError != static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_CANCELLED))) {
+        std::wstring msg = snap.lastSyncErrorText.empty()
+                               ? FormatSyncErrorFriendly(snap.lastSyncError)
+                               : snap.lastSyncErrorText;
+        if (!msg.empty()) {
+            errStr = L"   |   Last Error: " + msg;
+        }
     }
 
     std::wstring xferStr;
@@ -151,9 +159,9 @@ std::wstring BuildSummaryText(const SyncSnapshot &snap) {
     wchar_t buf[1024]{};
     _snwprintf_s(
         buf, ARRAYSIZE(buf), _TRUNCATE,
-        L"Status: %s   |   Connection: %s   |   Last Sync: %s%s\r\n"
+        L"Status: %s   |   Connection: %s   |   Last Sync: %s%s%s\r\n"
         L"Shares: %s   |   Cached: %d   |   Uploads: %d   |   Conflicts: %d",
-        snap.statusText.c_str(), conn.c_str(), lastSync.c_str(), xferStr.c_str(),
+        snap.statusText.c_str(), conn.c_str(), lastSync.c_str(), errStr.c_str(), xferStr.c_str(),
         snap.detectedSharesText.c_str(), snap.totalItems, snap.dirtyCount, snap.conflictCount);
     return buf;
 }

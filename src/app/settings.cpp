@@ -94,6 +94,9 @@ void ReadSettingsFromKey(HKEY root, LPCWSTR subkey, AppSettings &s, REGSAM extra
     ReadDword(hKey, L"PollSeconds", s.pollSeconds);
     ReadBool(hKey, L"SyncOnStartup", s.syncOnStartup);
     ReadBool(hKey, L"SyncOnReconnect", s.syncOnReconnect);
+    ReadBool(hKey, L"InstantUploadOnEdit", s.instantUploadOnEdit);
+    ReadDword(hKey, L"UploadDebounceSeconds", s.uploadDebounceSeconds);
+    ReadBool(hKey, L"UseSyncCenterForManualSync", s.useSyncCenterForManualSync);
     ReadDword(hKey, L"ConflictPolicy", s.conflictPolicy);
     ReadBool(hKey, L"ShutdownGuard", s.shutdownGuard);
     ReadBool(hKey, L"ShowNotifications", s.showNotifications);
@@ -128,6 +131,7 @@ void AppSettings::Clamp() {
     arcThickness = ClampInt(arcThickness, 6, 18);
     textColorMode = ClampInt(textColorMode, TEXT_AUTO, TEXT_BLACK);
     pollSeconds = ClampInt(pollSeconds, 2, 60);
+    uploadDebounceSeconds = ClampInt(uploadDebounceSeconds, 1, 30);
     conflictPolicy = ClampInt(conflictPolicy, CONFLICT_LOG, CONFLICT_KEEP_ALL);
 }
 
@@ -215,6 +219,9 @@ bool SaveSettings(const AppSettings &input) {
     WriteDword(hKey, L"PollSeconds", s.pollSeconds);
     WriteBool(hKey, L"SyncOnStartup", s.syncOnStartup);
     WriteBool(hKey, L"SyncOnReconnect", s.syncOnReconnect);
+    WriteBool(hKey, L"InstantUploadOnEdit", s.instantUploadOnEdit);
+    WriteDword(hKey, L"UploadDebounceSeconds", s.uploadDebounceSeconds);
+    WriteBool(hKey, L"UseSyncCenterForManualSync", s.useSyncCenterForManualSync);
     WriteDword(hKey, L"ConflictPolicy", s.conflictPolicy);
     WriteBool(hKey, L"ShutdownGuard", s.shutdownGuard);
     WriteBool(hKey, L"ShowNotifications", s.showNotifications);

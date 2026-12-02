@@ -62,6 +62,9 @@ struct AppSettings {
     int pollSeconds = 5;           // 2..60
     bool syncOnStartup = true;
     bool syncOnReconnect = true;
+    bool instantUploadOnEdit = true;
+    int uploadDebounceSeconds = 3; // 1..30
+    bool useSyncCenterForManualSync = true;
     int conflictPolicy = CONFLICT_LOG;
     bool shutdownGuard = true;
     bool showNotifications = true;

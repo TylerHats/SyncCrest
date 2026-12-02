@@ -15,6 +15,7 @@
 
 #include "../common/app_info.h"
 #include "../common/csc_helper.h"
+#include "../common/netcache_policy.h"
 #include "../common/theme_helper.h"
 #include "details_dialog.h"
 #include "renderer.h"
@@ -115,6 +116,7 @@ struct AppState {
 
     // Shutdown Upload Guard
     bool shutdownBlocked = false;
+    bool shutdownPendingUpload = false;
 
     // Demo showcase mode (--demo / --demo-state)
     bool demoMode = false;
@@ -157,6 +159,46 @@ void SetShutdownGuardState(bool block, const std::wstring &reason) {
 }
 
 void UpdateShutdownBlockReasonFromSnapshot(const SyncSnapshot &snap) {
+    if (g_app.shutdownPendingUpload) {
+        if (g_app.settings.shutdownGuard && snap.cscEnabled && snap.cscActive &&
+            snap.dirtyCount > 0) {
+            std::wstring reason;
+            if (snap.serverReachable && !snap.paused) {
+                wchar_t buf[256]{};
+                _snwprintf_s(
+                    buf, ARRAYSIZE(buf), _TRUNCATE,
+                    L"Uploading %d modified offline file%s — shutdown will continue automatically when done.",
+                    snap.dirtyCount, snap.dirtyCount == 1 ? L"" : L"s");
+                reason = buf;
+            } else if (snap.paused) {
+                wchar_t buf[256]{};
+                _snwprintf_s(
+                    buf, ARRAYSIZE(buf), _TRUNCATE,
+                    L"Sync is paused with %d modified offline file%s not uploaded yet.",
+                    snap.dirtyCount, snap.dirtyCount == 1 ? L"" : L"s");
+                reason = buf;
+            } else {
+                wchar_t buf[256]{};
+                _snwprintf_s(
+                    buf, ARRAYSIZE(buf), _TRUNCATE,
+                    L"%d modified offline file%s pending upload (waiting for server).",
+                    snap.dirtyCount, snap.dirtyCount == 1 ? L"" : L"s");
+                reason = buf;
+            }
+            SetShutdownGuardState(true, reason);
+            return;
+        }
+
+        // Pending uploads cleared while waiting on Windows Shutdown Guard — release block and exit
+        // so Windows can automatically continue shutting down.
+        g_app.shutdownPendingUpload = false;
+        SetShutdownGuardState(false, L"");
+        if (g_app.hwnd && IsWindow(g_app.hwnd)) {
+            DestroyWindow(g_app.hwnd);
+        }
+        return;
+    }
+
     if (g_app.settings.shutdownGuard && snap.cscEnabled && snap.cscActive && snap.dirtyCount > 0) {
         wchar_t msg[256]{};
         _snwprintf_s(
@@ -672,7 +714,8 @@ void ApplySnapshotToAnimationTargets(const SyncSnapshot &snap) {
     MaybeSendTransitionNotifications(snap);
 
     if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
-        UpdateSettingsDialogSharesInfo(g_app.settingsHwnd, snap.detectedSharesText);
+        UpdateSettingsDialogSharesInfo(g_app.settingsHwnd, snap.detectedSharesText,
+                                       snap.detectedHosts);
     }
     if (g_app.detailsHwnd && IsWindow(g_app.detailsHwnd)) {
         UpdateDetailsDialogSnapshot(g_app.detailsHwnd, snap);
@@ -721,7 +764,8 @@ void OpenOrFocusSettings() {
         return;
     }
     g_app.settingsHwnd = OpenSettingsDialog(g_app.hwnd, g_app.settings,
-                                            g_app.latestSnap.detectedSharesText);
+                                            g_app.latestSnap.detectedSharesText,
+                                            g_app.latestSnap.detectedHosts, g_app.demoMode);
 }
 
 void OpenOrFocusDetails() {
@@ -789,6 +833,24 @@ void TriggerSyncNow() {
         return;
     }
     g_app.monitor.TriggerManualSync();
+
+    SyncSnapshot opt = g_app.latestSnap;
+    opt.paused = false;
+    opt.syncRunning = true;
+    opt.manualSyncRunning = true;
+    opt.lastSyncError = 0;
+    opt.lastSyncErrorText.clear();
+    if (opt.dirtyCount > 0 || opt.localDirtyBytes > 0) {
+        opt.state = SyncVisualState::Uploading;
+        opt.statusText = g_app.settings.showCount
+                             ? (L"Uploading (" + std::to_wstring(opt.dirtyCount) + L")")
+                             : L"Uploading...";
+    } else {
+        opt.state = SyncVisualState::CatchingUp;
+        opt.statusText = L"Syncing...";
+        opt.leftFill = (std::min)(opt.leftFill, 0.25f);
+    }
+    ApplySnapshotToAnimationTargets(opt);
 }
 
 void ShowAboutDialog() {
@@ -822,12 +884,7 @@ void ShowContextMenu(POINT screenPt) {
 
     std::wstring header = L"Status: " + g_app.latestSnap.statusText;
     if (g_app.latestSnap.hasCompletedSync) {
-        wchar_t tbuf[48]{};
-        GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_NOSECONDS, &g_app.latestSnap.lastSyncTime,
-                       nullptr, tbuf, ARRAYSIZE(tbuf));
-        header += L"  (Last: ";
-        header += tbuf;
-        header += L")";
+        header += L"  (Last: " + FormatTimestampCompact(g_app.latestSnap.lastSyncTime) + L")";
     }
 
     AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, IDM_STATUS_HEADER, header.c_str());
@@ -906,6 +963,7 @@ SyncSnapshot MakeDemoSnapshotForName(const std::wstring &name, bool includeSampl
     s.connectMode = ConnectMode::SlowLink;
     s.serverReachable = true;
     s.detectedSharesText = L"\\\\fileserver\\RedirectedFolders\\alex";
+    s.detectedHosts = {L"fileserver"};
     s.targetPaths = {L"\\\\fileserver\\RedirectedFolders\\alex"};
     GetLocalTime(&s.lastSyncTime);
     s.hasCompletedSync = true;
@@ -1298,9 +1356,13 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             if (!g_app.demoMode && g_app.settings.shutdownGuard &&
                 g_app.latestSnap.cscEnabled && g_app.latestSnap.cscActive &&
                 g_app.latestSnap.dirtyCount > 0) {
+                g_app.shutdownPendingUpload = true;
+                if (!IsWindowVisible(hwnd)) {
+                    ShowWindow(hwnd, SW_SHOWNA);
+                }
                 UpdateShutdownBlockReasonFromSnapshot(g_app.latestSnap);
-                if (g_app.latestSnap.serverReachable && !g_app.monitor.IsPaused()) {
-                    g_app.monitor.TriggerManualSync();
+                if (g_app.latestSnap.serverReachable) {
+                    g_app.monitor.TriggerTargetedUploadNow();
                 }
                 return FALSE;
             }
@@ -1309,7 +1371,13 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
         case WM_ENDSESSION: {
             if (wParam) {
+                g_app.shutdownPendingUpload = false;
+                SetShutdownGuardState(false, L"");
                 DestroyWindow(hwnd);
+            } else {
+                g_app.shutdownPendingUpload = false;
+                ApplyDisplayModeVisibility();
+                UpdateShutdownBlockReasonFromSnapshot(g_app.latestSnap);
             }
             return 0;
         }
@@ -1548,6 +1616,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    NetCachePolicyState cliCscPolicy;
+    if (argv && TryParseApplyCscPolicyArgs(argc, argv, cliCscPolicy)) {
+        LocalFree(argv);
+        DWORD polErr = ERROR_SUCCESS;
+        bool ok = ApplyNetCachePolicy(cliCscPolicy, polErr);
+        return ok ? 0 : static_cast<int>(polErr ? polErr : ERROR_ACCESS_DENIED);
+    }
+
     bool wantExit = argv && HasCmdFlag(argc, argv, L"--exit");
     bool wantSettings = argv && HasCmdFlag(argc, argv, L"--settings");
     bool wantStatusJson = argv && HasCmdFlag(argc, argv, L"--status-json");

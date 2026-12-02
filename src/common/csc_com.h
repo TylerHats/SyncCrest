@@ -162,4 +162,78 @@ struct IOfflineFilesEventsCompat : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Ping() = 0;
 };
 
+// Windows Sync Center (SyncMgr) handler & control definitions from Windows SDK SyncMgr.h
+constexpr wchar_t OFFLINE_FILES_SYNCMGR_HANDLER_ID[] =
+    L"{750FDF10-2A26-11D1-A3EA-080036587F03}";
+
+// {1A1F4206-0688-4E7F-BE03-D82EC69DF9A5}
+constexpr CLSID CLSID_SyncMgrControl = {
+    0x1A1F4206, 0x0688, 0x4E7F, {0xBE, 0x03, 0xD8, 0x2E, 0xC6, 0x9D, 0xF9, 0xA5}};
+
+// {9B63616C-36B2-46BC-959F-C1593952D19B}
+constexpr IID IID_ISyncMgrControlCompat = {
+    0x9B63616C, 0x36B2, 0x46BC, {0x95, 0x9F, 0xC1, 0x59, 0x39, 0x52, 0xD1, 0x9B}};
+
+// {2B90F17E-5A3E-4B33-BB7F-1BC48056B94D}
+constexpr IID IID_ISyncMgrSyncResultCompat = {
+    0x2B90F17E, 0x5A3E, 0x4B33, {0xBB, 0x7F, 0x1B, 0xC4, 0x80, 0x56, 0xB9, 0x4D}};
+
+// SYNCMGR_SYNC_CONTROL_FLAGS
+constexpr DWORD SC_SYNCMGR_SCF_NONE = 0u;
+constexpr DWORD SC_SYNCMGR_SCF_IGNORE_IF_ALREADY_SYNCING = 0x1u;
+
+// SYNCMGR_CONTROL_FLAGS
+constexpr DWORD SC_SYNCMGR_CF_NONE = 0u;
+constexpr DWORD SC_SYNCMGR_CF_NOWAIT = 0u;
+constexpr DWORD SC_SYNCMGR_CF_WAIT = 0x1u;
+constexpr DWORD SC_SYNCMGR_CF_NOUI = 0x2u;
+
+// SYNCMGR_PROGRESS_STATUS
+constexpr DWORD SC_SYNCMGR_PS_UPDATING = 1u;
+constexpr DWORD SC_SYNCMGR_PS_UPDATING_INDETERMINATE = 2u;
+constexpr DWORD SC_SYNCMGR_PS_SUCCEEDED = 3u;
+constexpr DWORD SC_SYNCMGR_PS_FAILED = 4u;
+constexpr DWORD SC_SYNCMGR_PS_CANCELED = 5u;
+constexpr DWORD SC_SYNCMGR_PS_DISCONNECTED = 6u;
+
+struct ISyncMgrSyncResultCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Result(
+        DWORD nStatus, UINT cError, UINT cConflicts) = 0;
+};
+
+struct ISyncMgrControlCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE StartHandlerSync(
+        LPCWSTR pszHandlerID, HWND hwndOwner, IUnknown *punk,
+        DWORD nSyncControlFlags, ISyncMgrSyncResultCompat *pResult) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StartItemSync(
+        LPCWSTR pszHandlerID, LPCWSTR *ppszItemIDs, ULONG cItems,
+        HWND hwndOwner, IUnknown *punk, DWORD nSyncControlFlags,
+        ISyncMgrSyncResultCompat *pResult) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StartSyncAll(HWND hwndOwner) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StopHandlerSync(LPCWSTR pszHandlerID) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StopItemSync(
+        LPCWSTR pszHandlerID, LPCWSTR *ppszItemIDs, ULONG cItems) = 0;
+    virtual HRESULT STDMETHODCALLTYPE StopSyncAll() = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateHandlerCollection(
+        REFCLSID rclsidCollectionID, DWORD nControlFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateHandler(
+        LPCWSTR pszHandlerID, DWORD nControlFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateItem(
+        LPCWSTR pszHandlerID, LPCWSTR pszItemID, DWORD nControlFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateEvents(
+        LPCWSTR pszHandlerID, LPCWSTR pszItemID, DWORD nControlFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateConflict(
+        LPCWSTR pszHandlerID, LPCWSTR pszItemID, IUnknown *pConflict,
+        DWORD nReason) = 0;
+    virtual HRESULT STDMETHODCALLTYPE UpdateConflicts(
+        LPCWSTR pszHandlerID, LPCWSTR pszItemID, DWORD nControlFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ActivateHandler(
+        BOOL fActivate, LPCWSTR pszHandlerID, HWND hwndOwner, DWORD nControlFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnableHandler(
+        BOOL fEnable, LPCWSTR pszHandlerID, HWND hwndOwner, DWORD nControlFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnableItem(
+        BOOL fEnable, LPCWSTR pszHandlerID, LPCWSTR pszItemID,
+        HWND hwndOwner, DWORD nControlFlags) = 0;
+};
+
 }  // namespace synccrest
