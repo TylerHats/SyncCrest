@@ -1,0 +1,52 @@
+name: Publish WinGet Package
+
+on:
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v1.1.0) to submit to microsoft/winget-pkgs"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish-winget:
+    name: Submit manifest update to winget-pkgs
+    runs-on: windows-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.release.draft && !github.event.release.prerelease)
+    steps:
+      - name: Check WinGet PAT configuration
+        id: check_token
+        shell: pwsh
+        env:
+          HAS_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+        run: |
+          if ($env:HAS_TOKEN -ne 'true') {
+            Write-Host "::notice::WINGET_TOKEN repository secret is not configured; skipping automated WinGet PR submission."
+            "configured=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "configured=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Run winget-releaser (release event)
+        if: steps.check_token.outputs.configured == 'true' && github.event_name == 'release'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: TylerHats.SyncCrest
+          installers-regex: '^SyncCrest-Setup-.*\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}
+
+      - name: Run winget-releaser (manual dispatch)
+        if: steps.check_token.outputs.configured == 'true' && github.event_name == 'workflow_dispatch'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: TylerHats.SyncCrest
+          version: ${{ inputs.version }}
+          installers-regex: '^SyncCrest-Setup-.*\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}

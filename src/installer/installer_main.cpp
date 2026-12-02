@@ -22,6 +22,7 @@
 
 #include "../common/app_info.h"
 #include "../common/csc_helper.h"
+#include "../common/theme_helper.h"
 
 namespace synccrest {
 
@@ -54,6 +55,7 @@ struct InstallOptions {
     bool addShortcut = true;
     bool enableCscIfDisabled = true;
     bool launchAfter = true;
+    bool writeUserPrefs = false;
     std::wstring installDir;
 
     // Optional HKLM default overrides from silent install switches
@@ -64,9 +66,11 @@ struct InstallOptions {
     OptValue<bool> lockPosition;
     OptValue<bool> shutdownGuard;
     OptValue<bool> showNotifications;
+    OptValue<bool> showTransferSpeed;
+    OptValue<bool> showTransferEta;
     OptValue<std::wstring> monitoredPath;
     OptValue<int> pollSeconds;      // 2..60
-    OptValue<int> conflictPolicy;   // 0=Log, 1=Latest, 2=Local, 3=Remote
+    OptValue<int> conflictPolicy;   // 0=Log, 1=Latest, 2=Local, 3=Remote, 4=KeepAll
 };
 
 struct InstallResult {
@@ -83,6 +87,7 @@ struct InstallerUiState {
     HFONT uiFont = nullptr;
     HFONT boldFont = nullptr;
     bool installing = false;
+    DialogTheme theme;
 };
 
 InstallerUiState g_inst;
@@ -197,8 +202,9 @@ void WriteRegDword(HKEY hKey, LPCWSTR name, DWORD val) {
 void ApplyCliDefaultsToRegistry(const InstallOptions &opts) {
     bool anySet = opts.displayMode.set || opts.bgStyle.set || opts.bgOpacity.set ||
                   opts.scalePercent.set || opts.lockPosition.set || opts.shutdownGuard.set ||
-                  opts.showNotifications.set || opts.monitoredPath.set || opts.pollSeconds.set ||
-                  opts.conflictPolicy.set;
+                  opts.showNotifications.set || opts.showTransferSpeed.set ||
+                  opts.showTransferEta.set || opts.monitoredPath.set ||
+                  opts.pollSeconds.set || opts.conflictPolicy.set;
     if (!anySet) {
         return;
     }
@@ -214,6 +220,8 @@ void ApplyCliDefaultsToRegistry(const InstallOptions &opts) {
             if (opts.lockPosition.set) WriteRegDword(hKey, L"LockPosition", opts.lockPosition.value ? 1u : 0u);
             if (opts.shutdownGuard.set) WriteRegDword(hKey, L"ShutdownGuard", opts.shutdownGuard.value ? 1u : 0u);
             if (opts.showNotifications.set) WriteRegDword(hKey, L"ShowNotifications", opts.showNotifications.value ? 1u : 0u);
+            if (opts.showTransferSpeed.set) WriteRegDword(hKey, L"ShowTransferSpeed", opts.showTransferSpeed.value ? 1u : 0u);
+            if (opts.showTransferEta.set) WriteRegDword(hKey, L"ShowTransferEta", opts.showTransferEta.value ? 1u : 0u);
             if (opts.monitoredPath.set) WriteRegStr(hKey, L"MonitoredPath", opts.monitoredPath.value);
             if (opts.pollSeconds.set) WriteRegDword(hKey, L"PollSeconds", static_cast<DWORD>(opts.pollSeconds.value));
             if (opts.conflictPolicy.set) WriteRegDword(hKey, L"ConflictPolicy", static_cast<DWORD>(opts.conflictPolicy.value));
@@ -221,9 +229,11 @@ void ApplyCliDefaultsToRegistry(const InstallOptions &opts) {
         }
     };
 
-    // Write machine defaults under HKLM; also update current user's overrides if requested on this host
+    // Write enterprise/machine defaults under HKLM only unless /USERPREFS is explicitly passed
     writeToKey(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY);
-    writeToKey(HKEY_CURRENT_USER, 0);
+    if (opts.writeUserPrefs) {
+        writeToKey(HKEY_CURRENT_USER, 0);
+    }
 }
 
 bool LaunchViaExplorerShellExecute(const std::wstring &exePath, const std::wstring &workDir) {
@@ -478,8 +488,8 @@ InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
         WriteRegStr(uninstKey, L"Comments",
                     L"Lightweight desktop & system tray sync arc indicator for Windows Offline Files (CSC).");
         WriteRegDword(uninstKey, L"EstimatedSize", estKb);
-        WriteRegDword(uninstKey, L"VersionMajor", 1);
-        WriteRegDword(uninstKey, L"VersionMinor", 0);
+        WriteRegDword(uninstKey, L"VersionMajor", APP_VERSION_MAJOR);
+        WriteRegDword(uninstKey, L"VersionMinor", APP_VERSION_MINOR);
         WriteRegDword(uninstKey, L"NoModify", 1);
         WriteRegDword(uninstKey, L"NoRepair", 1);
         RegCloseKey(uninstKey);
@@ -555,8 +565,11 @@ void PaintHeaderBanner(HWND hwnd, HDC hdc) {
     float textX = badgePad + badgeSz + 12.0f * s;
     g.DrawString(L"SyncCrest Setup", -1, &titleFont,
                  Gdiplus::PointF(textX, 13.0f * s), &whiteBrush);
-    g.DrawString(L"Version 1.0.0  \u2022  Windows Offline Files Indicator  \u2022  GPL-3.0", -1,
-                 &subFont, Gdiplus::PointF(textX, 39.0f * s), &mutedBrush);
+    std::wstring bannerSub =
+        std::wstring(L"Version ") + APP_VERSION_STR +
+        L"  \u2022  Windows Offline Files Indicator  \u2022  GPL-3.0";
+    g.DrawString(bannerSub.c_str(), -1, &subFont,
+                 Gdiplus::PointF(textX, 39.0f * s), &mutedBrush);
 
     Gdiplus::Graphics out(hdc);
     out.DrawImage(&bmp, 0, 0);
@@ -738,11 +751,38 @@ LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                                              inst, nullptr);
             applyFont(btnCancel, g_inst.uiFont);
             SetFocus(btnInstall);
+            ApplyDialogDarkTheme(hwnd, g_inst.theme);
             return 0;
         }
 
         case DM_GETDEFID:
             return MAKELRESULT(IDC_BTN_INSTALL, DC_HASDEFID);
+
+        case WM_ERASEBKGND: {
+            if (HandleThemeEraseBkgnd(hwnd, reinterpret_cast<HDC>(wParam), g_inst.theme)) {
+                return 1;
+            }
+            break;
+        }
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+        case WM_CTLCOLOREDIT: {
+            LRESULT res = 0;
+            if (HandleThemeCtlColor(msg, reinterpret_cast<HDC>(wParam),
+                                    reinterpret_cast<HWND>(lParam), g_inst.theme, res)) {
+                return res;
+            }
+            break;
+        }
+
+        case WM_SETTINGCHANGE: {
+            if (lParam && _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
+                RefreshDarkModeMenuThemes();
+                ApplyDialogDarkTheme(hwnd, g_inst.theme);
+            }
+            return 0;
+        }
 
         case WM_COMMAND: {
             int id = LOWORD(wParam);
@@ -787,7 +827,8 @@ LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 }
 
                 std::wstring doneMsg =
-                    L"SyncCrest v1.0.0 was installed successfully.\n\n"
+                    std::wstring(L"SyncCrest v") + APP_VERSION_STR +
+                    L" was installed successfully.\n\n"
                     L"Click the desktop or system tray sync arc to inspect pending uploads or conflicts, "
                     L"or right-click to trigger a manual sync, pause sync, or customize settings.";
                 if (res.rebootRequired) {
@@ -869,12 +910,20 @@ void ParseInstallerArgs(InstallOptions &opts) {
             opts.lockPosition = {true, true};
         } else if (_wcsicmp(a, L"/UNLOCK") == 0) {
             opts.lockPosition = {true, false};
+        } else if (_wcsicmp(a, L"/USERPREFS") == 0) {
+            opts.writeUserPrefs = true;
         } else if (_wcsnicmp(a, L"/SHUTDOWNGUARD=", 15) == 0) {
             bool b = true;
             if (ParseOnOffValue(a + 15, b)) opts.shutdownGuard = {true, b};
         } else if (_wcsnicmp(a, L"/NOTIFICATIONS=", 15) == 0) {
             bool b = true;
             if (ParseOnOffValue(a + 15, b)) opts.showNotifications = {true, b};
+        } else if (_wcsnicmp(a, L"/SHOWSPEED=", 11) == 0) {
+            bool b = false;
+            if (ParseOnOffValue(a + 11, b)) opts.showTransferSpeed = {true, b};
+        } else if (_wcsnicmp(a, L"/SHOWETA=", 9) == 0) {
+            bool b = false;
+            if (ParseOnOffValue(a + 9, b)) opts.showTransferEta = {true, b};
         } else if (_wcsnicmp(a, L"/PATH=", 6) == 0) {
             opts.monitoredPath = {true, std::wstring(a + 6)};
         } else if (_wcsnicmp(a, L"/POLL=", 6) == 0) {
@@ -886,6 +935,7 @@ void ParseInstallerArgs(InstallOptions &opts) {
             else if (_wcsicmp(v, L"LATEST") == 0) opts.conflictPolicy = {true, 1};
             else if (_wcsicmp(v, L"LOCAL") == 0) opts.conflictPolicy = {true, 2};
             else if (_wcsicmp(v, L"REMOTE") == 0) opts.conflictPolicy = {true, 3};
+            else if (_wcsicmp(v, L"KEEPALL") == 0) opts.conflictPolicy = {true, 4};
         }
     }
     LocalFree(argv);
@@ -897,6 +947,9 @@ void ParseInstallerArgs(InstallOptions &opts) {
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     using namespace synccrest;
+
+    HardenProcessDllSearchPath();
+    InitDarkModeMenuSupport();
 
     HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -958,9 +1011,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     int x = work.left + ((work.right - work.left) - ww) / 2;
     int y = work.top + ((work.bottom - work.top) - wh) / 2;
 
+    std::wstring setupTitle = std::wstring(L"SyncCrest v") + APP_VERSION_STR + L" - Setup";
     HWND hwnd = CreateWindowExW(
         0, INSTALLER_WND_CLASS,
-        L"SyncCrest v1.0.0 - Setup",
+        setupTitle.c_str(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
         x, y, ww, wh, nullptr, nullptr, hInstance, nullptr);
 

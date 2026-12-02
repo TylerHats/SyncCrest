@@ -65,9 +65,17 @@ void ReadSettingsFromKey(HKEY root, LPCWSTR subkey, AppSettings &s, REGSAM extra
     }
 
     ReadDword(hKey, L"DisplayMode", s.displayMode);
-    ReadBool(hKey, L"HasSavedPos", s.hasSavedPos);
+    bool gotSavedPos = ReadBool(hKey, L"HasSavedPos", s.hasSavedPos);
     ReadDword(hKey, L"PosX", s.posX);
     ReadDword(hKey, L"PosY", s.posY);
+    bool gotAnchor = ReadBool(hKey, L"HasAnchor", s.hasAnchor);
+    if (gotSavedPos && s.hasSavedPos && !gotAnchor) {
+        s.hasAnchor = false;
+    }
+    ReadBool(hKey, L"AnchorRight", s.anchorRight);
+    ReadBool(hKey, L"AnchorBottom", s.anchorBottom);
+    ReadDword(hKey, L"AnchorOffsetX", s.anchorOffsetX);
+    ReadDword(hKey, L"AnchorOffsetY", s.anchorOffsetY);
     ReadBool(hKey, L"LockPosition", s.lockPosition);
 
     ReadDword(hKey, L"BgStyle", s.bgStyle);
@@ -79,6 +87,8 @@ void ReadSettingsFromKey(HKEY root, LPCWSTR subkey, AppSettings &s, REGSAM extra
     ReadBool(hKey, L"TextShadow", s.textShadow);
     ReadBool(hKey, L"ShowLabel", s.showLabel);
     ReadBool(hKey, L"ShowCount", s.showCount);
+    ReadBool(hKey, L"ShowTransferSpeed", s.showTransferSpeed);
+    ReadBool(hKey, L"ShowTransferEta", s.showTransferEta);
 
     ReadString(hKey, L"MonitoredPath", s.monitoredPath);
     ReadDword(hKey, L"PollSeconds", s.pollSeconds);
@@ -109,6 +119,8 @@ void WriteString(HKEY hKey, LPCWSTR name, const std::wstring &val) {
 
 void AppSettings::Clamp() {
     displayMode = ClampInt(displayMode, DISPLAY_BOTH, DISPLAY_TRAY);
+    anchorOffsetX = ClampInt(anchorOffsetX, -2000, 10000);
+    anchorOffsetY = ClampInt(anchorOffsetY, -2000, 10000);
     bgStyle = ClampInt(bgStyle, BG_AUTO, BG_LIGHT);
     bgOpacity = ClampInt(bgOpacity, 0, 100);
     cornerRadius = ClampInt(cornerRadius, 0, 32);
@@ -116,7 +128,7 @@ void AppSettings::Clamp() {
     arcThickness = ClampInt(arcThickness, 6, 18);
     textColorMode = ClampInt(textColorMode, TEXT_AUTO, TEXT_BLACK);
     pollSeconds = ClampInt(pollSeconds, 2, 60);
-    conflictPolicy = ClampInt(conflictPolicy, CONFLICT_LOG, CONFLICT_KEEP_REMOTE);
+    conflictPolicy = ClampInt(conflictPolicy, CONFLICT_LOG, CONFLICT_KEEP_ALL);
 }
 
 bool IsSystemLightTheme() {
@@ -180,6 +192,11 @@ bool SaveSettings(const AppSettings &input) {
     WriteBool(hKey, L"HasSavedPos", s.hasSavedPos);
     WriteDword(hKey, L"PosX", s.posX);
     WriteDword(hKey, L"PosY", s.posY);
+    WriteBool(hKey, L"HasAnchor", s.hasAnchor);
+    WriteBool(hKey, L"AnchorRight", s.anchorRight);
+    WriteBool(hKey, L"AnchorBottom", s.anchorBottom);
+    WriteDword(hKey, L"AnchorOffsetX", s.anchorOffsetX);
+    WriteDword(hKey, L"AnchorOffsetY", s.anchorOffsetY);
     WriteBool(hKey, L"LockPosition", s.lockPosition);
 
     WriteDword(hKey, L"BgStyle", s.bgStyle);
@@ -191,6 +208,8 @@ bool SaveSettings(const AppSettings &input) {
     WriteBool(hKey, L"TextShadow", s.textShadow);
     WriteBool(hKey, L"ShowLabel", s.showLabel);
     WriteBool(hKey, L"ShowCount", s.showCount);
+    WriteBool(hKey, L"ShowTransferSpeed", s.showTransferSpeed);
+    WriteBool(hKey, L"ShowTransferEta", s.showTransferEta);
 
     WriteString(hKey, L"MonitoredPath", s.monitoredPath);
     WriteDword(hKey, L"PollSeconds", s.pollSeconds);

@@ -7,6 +7,7 @@
 #include <wchar.h>
 
 #include "../common/app_info.h"
+#include "../common/theme_helper.h"
 #include "renderer.h"
 
 namespace synccrest {
@@ -28,6 +29,8 @@ enum ControlIds : int {
     IDC_CHK_SHOW_LABEL = 1011,
     IDC_CHK_SHOW_COUNT = 1012,
     IDC_CHK_TEXT_SHADOW = 1013,
+    IDC_CHK_SHOW_SPEED = 1014,
+    IDC_CHK_SHOW_ETA = 1015,
 
     IDC_ED_MONITOR_PATH = 1020,
     IDC_LBL_DETECTED_SHARES = 1021,
@@ -58,6 +61,7 @@ struct DialogState {
     UINT dpi = 96;
     bool initialized = false;
     bool committed = false;
+    DialogTheme theme;
 };
 
 int S(int logicalPx, UINT dpi) {
@@ -98,6 +102,8 @@ void UpdateDependentControlStates(HWND dlg, const AppSettings &s) {
     EnableWindow(GetDlgItem(dlg, IDC_CHK_SHOW_COUNT), s.showLabel || !hasDesktop);
     EnableWindow(GetDlgItem(dlg, IDC_CHK_TEXT_SHADOW), hasDesktop && s.showLabel);
     EnableWindow(GetDlgItem(dlg, IDC_CB_TEXT_COLOR), hasDesktop && s.showLabel);
+    EnableWindow(GetDlgItem(dlg, IDC_CHK_SHOW_SPEED), hasDesktop && s.showLabel);
+    EnableWindow(GetDlgItem(dlg, IDC_CHK_SHOW_ETA), hasDesktop && s.showLabel);
     EnableWindow(GetDlgItem(dlg, IDC_CHK_LOCK_POS), hasDesktop);
     EnableWindow(GetDlgItem(dlg, IDC_BTN_RESET_POS), hasDesktop);
 }
@@ -128,6 +134,10 @@ void PopulateControlsFromSettings(HWND dlg, DialogState *st) {
                         s.showCount ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(dlg, IDC_CHK_TEXT_SHADOW, BM_SETCHECK,
                         s.textShadow ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(dlg, IDC_CHK_SHOW_SPEED, BM_SETCHECK,
+                        s.showTransferSpeed ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(dlg, IDC_CHK_SHOW_ETA, BM_SETCHECK,
+                        s.showTransferEta ? BST_CHECKED : BST_UNCHECKED, 0);
 
     SetDlgItemTextW(dlg, IDC_ED_MONITOR_PATH, s.monitoredPath.c_str());
     SetDlgItemTextW(dlg, IDC_LBL_DETECTED_SHARES, st->detectedShares.c_str());
@@ -170,6 +180,8 @@ void ReadControlsIntoWorking(HWND dlg, DialogState *st) {
     s.showLabel = (IsDlgButtonChecked(dlg, IDC_CHK_SHOW_LABEL) == BST_CHECKED);
     s.showCount = (IsDlgButtonChecked(dlg, IDC_CHK_SHOW_COUNT) == BST_CHECKED);
     s.textShadow = (IsDlgButtonChecked(dlg, IDC_CHK_TEXT_SHADOW) == BST_CHECKED);
+    s.showTransferSpeed = (IsDlgButtonChecked(dlg, IDC_CHK_SHOW_SPEED) == BST_CHECKED);
+    s.showTransferEta = (IsDlgButtonChecked(dlg, IDC_CHK_SHOW_ETA) == BST_CHECKED);
 
     wchar_t pathBuf[512]{};
     GetDlgItemTextW(dlg, IDC_ED_MONITOR_PATH, pathBuf, ARRAYSIZE(pathBuf));
@@ -282,8 +294,8 @@ void BuildControls(HWND dlg, DialogState *st) {
         return hWnd;
     };
 
-    // Group 1: Visual Style & Display (y=10, h=254)
-    addGroup(L"Display && Visual Style (Live Preview)", 14, 10, 432, 254);
+    // Group 1: Visual Style & Display (y=10, h=278)
+    addGroup(L"Display && Visual Style (Live Preview)", 14, 10, 432, 278);
 
     addLabel(L"Display Mode:", 28, 36, 105, 20);
     HWND cbDisp = addCombo(IDC_CB_DISPLAY_MODE, 140, 32, 288, 120);
@@ -323,27 +335,29 @@ void BuildControls(HWND dlg, DialogState *st) {
 
     addCheck(L"Show status label", IDC_CHK_SHOW_LABEL, 28, 238, 165, 22);
     addCheck(L"Show pending file count", IDC_CHK_SHOW_COUNT, 206, 238, 215, 22);
+    addCheck(L"Show transfer speed (MB/s)", IDC_CHK_SHOW_SPEED, 28, 262, 178, 22);
+    addCheck(L"Show transfer ETA", IDC_CHK_SHOW_ETA, 206, 262, 215, 22);
 
-    // Group 2: Offline Files Monitoring & Sync (y=272, h=196)
-    addGroup(L"Offline Files Monitoring && Sync", 14, 272, 432, 196);
+    // Group 2: Offline Files Monitoring & Sync (y=296, h=196)
+    addGroup(L"Offline Files Monitoring && Sync", 14, 296, 432, 196);
 
-    addLabel(L"UNC Filter Path:", 28, 296, 105, 20);
+    addLabel(L"UNC Filter Path:", 28, 320, 105, 20);
     HWND edPath = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                  S(140, d), S(292, d), S(288, d), S(23, d), dlg,
+                                  S(140, d), S(316, d), S(288, d), S(23, d), dlg,
                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MONITOR_PATH)),
                                   inst, nullptr);
     ApplyFont(edPath, st->uiFont);
     SendMessageW(edPath, EM_SETCUEBANNER, TRUE,
                  reinterpret_cast<LPARAM>(L"Blank = Auto-detect all Offline Files & Redirected Folders"));
 
-    addLabel(L"Detected:", 28, 323, 105, 20);
-    addLabel(L"Auto-detecting...", 140, 323, 288, 30, IDC_LBL_DETECTED_SHARES);
+    addLabel(L"Detected:", 28, 347, 105, 20);
+    addLabel(L"Auto-detecting...", 140, 347, 288, 30, IDC_LBL_DETECTED_SHARES);
 
-    addLabel(L"Poll Interval (s):", 28, 358, 105, 20);
+    addLabel(L"Poll Interval (s):", 28, 382, 105, 20);
     HWND edPoll = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"5",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
-                                  S(140, d), S(355, d), S(56, d), S(23, d), dlg,
+                                  S(140, d), S(379, d), S(56, d), S(23, d), dlg,
                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_POLL_SEC)),
                                   inst, nullptr);
     ApplyFont(edPoll, st->uiFont);
@@ -356,33 +370,34 @@ void BuildControls(HWND dlg, DialogState *st) {
     SendMessageW(udPoll, UDM_SETBUDDY, reinterpret_cast<WPARAM>(edPoll), 0);
     SendMessageW(udPoll, UDM_SETRANGE32, 2, 60);
 
-    addLabel(L"Conflict Policy:", 212, 358, 96, 20);
-    HWND cbConf = addCombo(IDC_CB_CONFLICT, 310, 355, 118, 120);
+    addLabel(L"Conflict Policy:", 212, 382, 96, 20);
+    HWND cbConf = addCombo(IDC_CB_CONFLICT, 310, 379, 118, 120);
     SendMessageW(cbConf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Sync Center"));
     SendMessageW(cbConf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Keep Latest"));
     SendMessageW(cbConf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Keep Local"));
     SendMessageW(cbConf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Keep Remote"));
+    SendMessageW(cbConf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Keep Both"));
 
     addCheck(L"Trigger catch-up sync automatically at startup / logon", IDC_CHK_SYNC_STARTUP,
-             28, 386, 395, 22);
-    addCheck(L"Trigger catch-up sync when VPN / server reconnects", IDC_CHK_SYNC_RECONNECT,
              28, 410, 395, 22);
-    addCheck(L"Warn before shutdown when offline uploads are pending", IDC_CHK_SHUTDOWN_GUARD,
+    addCheck(L"Trigger catch-up sync when VPN / server reconnects", IDC_CHK_SYNC_RECONNECT,
              28, 434, 395, 22);
+    addCheck(L"Warn before shutdown when offline uploads are pending", IDC_CHK_SHUTDOWN_GUARD,
+             28, 458, 395, 22);
 
-    // Group 3: Position & Notifications (y=476, h=82)
-    addGroup(L"Desktop Position && Notifications", 14, 476, 432, 82);
+    // Group 3: Position & Notifications (y=500, h=82)
+    addGroup(L"Desktop Position && Notifications", 14, 500, 432, 82);
     addCheck(L"Lock widget position (prevent accidental dragging)", IDC_CHK_LOCK_POS,
-             28, 498, 290, 22);
-    addButton(L"Reset Position", IDC_BTN_RESET_POS, 326, 495, 104, 26);
+             28, 522, 290, 22);
+    addButton(L"Reset Position", IDC_BTN_RESET_POS, 326, 519, 104, 26);
     addCheck(L"Show tray notifications for catch-up, uploads, and conflicts", IDC_CHK_NOTIFICATIONS,
-             28, 526, 398, 22);
+             28, 550, 398, 22);
 
-    // Footer buttons (y=568)
-    addButton(L"Defaults", IDC_BTN_DEFAULTS, 14, 568, 86, 28);
-    addButton(L"Apply", IDC_BTN_APPLY, 184, 568, 82, 28);
-    addButton(L"OK", IDC_BTN_OK, 274, 568, 82, 28, BS_DEFPUSHBUTTON);
-    addButton(L"Cancel", IDC_BTN_CANCEL, 364, 568, 82, 28);
+    // Footer buttons (y=592)
+    addButton(L"Defaults", IDC_BTN_DEFAULTS, 14, 592, 86, 28);
+    addButton(L"Apply", IDC_BTN_APPLY, 184, 592, 82, 28);
+    addButton(L"OK", IDC_BTN_OK, 274, 592, 82, 28, BS_DEFPUSHBUTTON);
+    addButton(L"Cancel", IDC_BTN_CANCEL, 364, 592, 82, 28);
 }
 
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -398,11 +413,42 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             BuildControls(hwnd, st);
             PopulateControlsFromSettings(hwnd, st);
             SetFocus(GetDlgItem(hwnd, IDC_BTN_OK));
+            ApplyDialogDarkTheme(hwnd, st->theme);
             return 0;
         }
 
         case DM_GETDEFID:
             return MAKELRESULT(IDC_BTN_OK, DC_HASDEFID);
+
+        case WM_ERASEBKGND: {
+            if (st && HandleThemeEraseBkgnd(hwnd, reinterpret_cast<HDC>(wParam), st->theme)) {
+                return 1;
+            }
+            break;
+        }
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            if (st) {
+                LRESULT res = 0;
+                if (HandleThemeCtlColor(msg, reinterpret_cast<HDC>(wParam),
+                                        reinterpret_cast<HWND>(lParam), st->theme, res)) {
+                    return res;
+                }
+            }
+            break;
+        }
+
+        case WM_SETTINGCHANGE: {
+            if (st && lParam &&
+                _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
+                RefreshDarkModeMenuThemes();
+                ApplyDialogDarkTheme(hwnd, st->theme);
+            }
+            return 0;
+        }
 
         case WM_HSCROLL: {
             if (st && st->initialized) {
@@ -461,7 +507,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                   id == IDC_CB_TEXT_COLOR || id == IDC_CB_CONFLICT)) ||
                 (code == BN_CLICKED &&
                  (id == IDC_CHK_SHOW_LABEL || id == IDC_CHK_SHOW_COUNT ||
-                  id == IDC_CHK_TEXT_SHADOW || id == IDC_CHK_SYNC_STARTUP ||
+                  id == IDC_CHK_TEXT_SHADOW || id == IDC_CHK_SHOW_SPEED ||
+                  id == IDC_CHK_SHOW_ETA || id == IDC_CHK_SYNC_STARTUP ||
                   id == IDC_CHK_SYNC_RECONNECT || id == IDC_CHK_SHUTDOWN_GUARD ||
                   id == IDC_CHK_LOCK_POS || id == IDC_CHK_NOTIFICATIONS)) ||
                 (code == EN_CHANGE && (id == IDC_ED_POLL_SEC || id == IDC_ED_MONITOR_PATH));
@@ -544,7 +591,7 @@ HWND OpenSettingsDialog(HWND ownerWidget, const AppSettings &currentSettings,
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
 
     const int clientW = S(460, dpi);
-    const int clientH = S(608, dpi);
+    const int clientH = S(632, dpi);
     RECT rc{0, 0, clientW, clientH};
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE,
                        WS_EX_DLGMODALFRAME);

@@ -15,6 +15,7 @@
 
 #include "../common/app_info.h"
 #include "../common/csc_helper.h"
+#include "../common/theme_helper.h"
 
 namespace synccrest {
 
@@ -34,6 +35,7 @@ struct UninstState {
     UINT dpi = 96;
     HFONT titleFont = nullptr;
     HFONT uiFont = nullptr;
+    DialogTheme theme;
 };
 
 UninstState g_u;
@@ -98,15 +100,24 @@ void ScheduleSelfDelete(const std::wstring &selfExe, const std::wstring &install
     MoveFileExW(selfExe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
     MoveFileExW(installDir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
 
+    // Pass target paths via environment variables so cmd.exe never interprets metacharacters (&, %, ^, |) in custom paths.
+    SetEnvironmentVariableW(L"SYNCCREST_DEL_EXE", selfExe.c_str());
+    SetEnvironmentVariableW(L"SYNCCREST_DEL_DIR", installDir.c_str());
+
     std::wstring rmBlock =
-        L"del /f /q \"" + selfExe + L"\" 2>nul & rmdir \"" + installDir + L"\" 2>nul";
+        L"del /f /q \"%SYNCCREST_DEL_EXE%\" 2>nul & rmdir \"%SYNCCREST_DEL_DIR%\" 2>nul";
     std::wstring cmdArgs = L"/c ping -n 2 127.0.0.1 >nul & " + rmBlock +
                            L" & ping -n 3 127.0.0.1 >nul & " + rmBlock;
 
     wchar_t cmdExe[MAX_PATH]{};
-    GetEnvironmentVariableW(L"ComSpec", cmdExe, ARRAYSIZE(cmdExe));
-    if (cmdExe[0] == L'\0') {
-        wcscpy_s(cmdExe, L"cmd.exe");
+    UINT sysLen = GetSystemDirectoryW(cmdExe, ARRAYSIZE(cmdExe));
+    if (sysLen > 0 && sysLen + 10 < ARRAYSIZE(cmdExe)) {
+        wcscat_s(cmdExe, L"\\cmd.exe");
+    } else {
+        GetEnvironmentVariableW(L"ComSpec", cmdExe, ARRAYSIZE(cmdExe));
+        if (cmdExe[0] == L'\0') {
+            wcscpy_s(cmdExe, L"cmd.exe");
+        }
     }
 
     wchar_t safeCwd[MAX_PATH]{};
@@ -126,6 +137,9 @@ void ScheduleSelfDelete(const std::wstring &selfExe, const std::wstring &install
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
+
+    SetEnvironmentVariableW(L"SYNCCREST_DEL_EXE", nullptr);
+    SetEnvironmentVariableW(L"SYNCCREST_DEL_DIR", nullptr);
 }
 
 void ScheduleSelfDeleteNow() {
@@ -227,11 +241,37 @@ LRESULT CALLBACK UninstWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CANCEL)), inst, nullptr);
             SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(g_u.uiFont), TRUE);
             SetFocus(btnUninst);
+            ApplyDialogDarkTheme(hwnd, g_u.theme);
             return 0;
         }
 
         case DM_GETDEFID:
             return MAKELRESULT(IDC_BTN_UNINSTALL, DC_HASDEFID);
+
+        case WM_ERASEBKGND: {
+            if (HandleThemeEraseBkgnd(hwnd, reinterpret_cast<HDC>(wParam), g_u.theme)) {
+                return 1;
+            }
+            break;
+        }
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN: {
+            LRESULT res = 0;
+            if (HandleThemeCtlColor(msg, reinterpret_cast<HDC>(wParam),
+                                    reinterpret_cast<HWND>(lParam), g_u.theme, res)) {
+                return res;
+            }
+            break;
+        }
+
+        case WM_SETTINGCHANGE: {
+            if (lParam && _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
+                RefreshDarkModeMenuThemes();
+                ApplyDialogDarkTheme(hwnd, g_u.theme);
+            }
+            return 0;
+        }
 
         case WM_COMMAND: {
             int id = LOWORD(wParam);
@@ -290,6 +330,8 @@ void ParseArgs(bool &silent, bool &purge) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     using namespace synccrest;
 
+    HardenProcessDllSearchPath();
+    InitDarkModeMenuSupport();
     ParseArgs(g_u.silent, g_u.purgeSettings);
 
     if (g_u.silent) {

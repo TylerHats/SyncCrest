@@ -6,7 +6,7 @@
   <h3>Native Windows 10/11 Desktop &amp; System Tray Sync Arc Indicator and Shutdown Guard for Windows Offline Files (CSC)</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/SyncCrest/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v1.0.0" /></a>
+    <a href="https://github.com/TylerHats/SyncCrest/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/Release-v1.1.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v1.1.0" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-38BDF8?style=flat-square&labelColor=11161F&logo=windows" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Native-C%2B%2B17%20%7C%20Win32%20%7C%20CSC%20COM-818CF8?style=flat-square&labelColor=11161F" alt="Native C++17 Win32 CSC COM" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-F59E0B?style=flat-square&labelColor=11161F" alt="License GPL-3.0" /></a>
@@ -22,15 +22,15 @@
 When working over VPNs, Windows automatically shifts redirected folders into **Slow-Link Mode** (~80 ms default threshold) so opening cached files stays instantaneous while uploads and downloads run asynchronously in the background. SyncCrest sits unobtrusively on your desktop and system tray so you can immediately tell:
 
 1. **After boot, wake, or VPN connect** — whether background catch-up downloads from the file server have finished.
-2. **During offline edits & before shutdown** — whether locally modified files (`Dirty`) are still queued or uploading, backed by an active Windows **Shutdown Upload Guard** that warns before power-off or sign-out until edits reach the server.
+2. **During offline edits &amp; before shutdown** — whether locally modified files (`Dirty`) are still queued or uploading, backed by an active Windows **Shutdown Upload Guard** that warns before power-off or sign-out until edits reach the server.
 
 ---
 
 ## Visual States in Action
 
-| Desktop Widget (`Scale = 120%`) | System Tray Mini-Arc (`3x` zoom) |
-| :---: | :---: |
-| ![SyncCrest Desktop Arc Animation](docs/media/desktop-arc.gif) | ![SyncCrest System Tray Animation](docs/media/tray-arc.gif) |
+| Desktop Widget (`Scale = 120%`) | System Tray Mini-Arc (`3x` zoom) | Optional Speed &amp; ETA Tag (`Desktop Only`) |
+| :---: | :---: | :---: |
+| ![SyncCrest Desktop Arc Animation](docs/media/desktop-arc.gif) | ![SyncCrest System Tray Animation](docs/media/tray-arc.gif) | ![Desktop Transfer Speed and ETA](docs/media/desktop-transfer-tag.png) |
 
 | Visual State | Arc &amp; Cue Behavior | Meaning |
 | :--- | :--- | :--- |
@@ -48,7 +48,7 @@ When working over VPNs, Windows automatically shifts redirected folders into **S
 | :---: | :---: |
 | ![Dark Theme Widget](docs/media/desktop-dark.png) | ![Light Theme Widget](docs/media/desktop-light.png) |
 
-| Pending &amp; Conflicted Files Popover | Live-Preview Settings Dialog |
+| Pending &amp; Conflicted Files (Dark Theme + Safe Conflict Menu) | Live-Preview Settings Dialog (Dark Theme) |
 | :---: | :---: |
 | ![Pending and Conflicted Files](docs/media/details-popover.png) | ![Settings Dialog](docs/media/settings-dialog.png) |
 
@@ -60,35 +60,40 @@ When working over VPNs, Windows automatically shifts redirected folders into **S
 
 ## Key Features
 
-* **Direct Windows CSC COM Integration**: Subscribes directly to `IOfflineFilesEvents` via `IConnectionPointContainer` and drives `IOfflineFilesCache::Synchronize` with native `IOfflineFilesSyncProgress` item callbacks and `IOfflineFilesSyncConflictHandler` policies (with `Win32_OfflineFilesCache` / `Win32_OfflineFilesItem` WMI fallback).
+* **Direct Windows CSC COM Integration**: Subscribes directly to `IOfflineFilesEvents` via `IConnectionPointContainer` and drives `IOfflineFilesCache::Synchronize` with native `IOfflineFilesSyncProgress` item callbacks and `IOfflineFilesSyncConflictHandler` policies (with projected `Win32_OfflineFilesItem` WMI queries, cached SMB probes, and COM-event idle polling backoff).
 * **Synchronized Desktop &amp; System Tray Indicators**: Run **Both Desktop Widget &amp; System Tray** (default), **Desktop Widget Only**, or **System Tray Icon Only**, complete with optional tray balloon transition alerts for catch-ups, completed uploads, and sync conflicts.
+* **System Dark &amp; Light Mode Throughout**: Automatically follows Windows `AppsUseLightTheme` / `SystemUsesLightTheme` (`WM_SETTINGCHANGE` `ImmersiveColorSet`) across the desktop card, tray arc, Settings, Pending &amp; Conflicted Files, Setup/Uninstall wizards, and native Win32 right-click popup menus.
+* **Per-Item &amp; Mixed-Type Conflict Resolution**: Filter lists (`All Pending`, `Conflicts Only`, `Pending Uploads`, `Pending Downloads`), click column headers to group conflict subtypes (`Modified Both`, `Deleted on Server`, `Deleted Locally`, `File vs Folder`), multi-select (`Ctrl+A` or **Select Same Conflict Type**), and batch-resolve via **Keep Local**, **Keep Server**, **Keep Newer** (automatically guarding against delete and file-vs-folder overwrites), or **Keep Both** (renamed conflict copy). Supports up to 2,000 displayed items with total overflow tracking.
+* **Optional Desktop-Only Transfer Speed &amp; ETA (Default Off)**: Enable **Show transfer speed (`MB/s`)** and/or **Show transfer ETA** (`s`, `m s`, `h m s`) independently for active uploads/downloads on the desktop widget without cluttering the simplified system tray icon.
+* **Zero-Bloat Automatic Corner &amp; Edge Anchoring**: Dragging the desktop widget automatically anchors it relative to the nearest monitor corner/edge across resolution or DPI changes, widget scaling, and transfer-tag height shifts.
 * **Shutdown &amp; Logoff Upload Guard (Default On)**: Uses `ShutdownBlockReasonCreate` and `WM_QUERYENDSESSION` when pending local edits (`dirtyCount > 0`) exist, nudging an immediate upload if the server is reachable and blocking accidental shutdown data loss.
-* **Click-Through Inspection &amp; Pause Control**: Left-clicking either indicator opens the **Pending &amp; Conflicted Files** popover (`Sync Now`, `Pause Sync` / `Resume Sync` with real-time `QueryAbort` cancellation, `Open Folder`, and `Open Sync Center`). Double-clicking opens `mobsync.exe` directly.
-* **Wake, VPN &amp; Startup Sync Triggers**: Automatically triggers catch-up sync at logon, system resume (`WM_POWERBROADCAST`), and IP interface transitions (`NotifyIpInterfaceChange`).
-* **Follow System Theme &amp; Desktop Pinning**: Dynamically follows Windows `AppsUseLightTheme` / `SystemUsesLightTheme` (`WM_SETTINGCHANGE` `ImmersiveColorSet`), remains visible across **Show Desktop (`Win+D`)** without covering normal application windows, and supports Ctrl+Drag / position locking.
-* **Zero Runtime Dependencies**: Self-contained statically linked x64 C++17 / Win32 / GDI+ binaries (`SyncCrest.exe`, `Uninstall.exe`, `SyncCrest-Setup-1.0.0.exe`).
+* **Instant Optimistic Pause/Resume &amp; Click-Through Controls**: Left-clicking opens **Pending &amp; Conflicted Files**; toggling **Pause Sync** / **Resume Sync** updates UI state immediately even when SMB port `445` is unreachable and aborts active COM sync via `QueryAbort`. Double-clicking opens `mobsync.exe` directly.
+* **Hardened Native Binaries**: Enforces `LOAD_LIBRARY_SEARCH_SYSTEM32` DLL search paths across all three EXEs, PIDL-based `SHOpenFolderAndSelectItems` folder reveal, environment-variable-safe uninstaller cleanup, and zero external runtime dependencies.
 
 ---
 
 ## Enterprise Deployment &amp; Silent Installation
 
-`SyncCrest-Setup-1.0.0.exe` supports unattended RMM/Intune/GPO deployment via silent CLI switches that configure machine-wide defaults under `HKLM\Software\SyncCrest` (and current user settings under `HKCU\Software\SyncCrest`):
+`SyncCrest-Setup-1.1.0.exe` supports unattended RMM/Intune/GPO deployment via silent CLI switches. By default, silent CLI switches configure machine-wide defaults under `HKLM\Software\SyncCrest` **without** overwriting existing per-user preferences in `HKCU\Software\SyncCrest` (pass `/USERPREFS` to write the current user key as well):
 
 ### Silent Installer Switches
 
 | Switch | Values | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `/S` \| `/SILENT` \| `/VERYSILENT` | — | Interactive | Runs unattended without GUI prompts; returns `0` or `3010` (CSC reboot required). |
+| `/USERPREFS` | — | Off | Also writes specified CLI configuration flags into `HKCU\Software\SyncCrest`. |
 | `/DISPLAY=` | `BOTH` \| `DESKTOP` \| `TRAY` | `BOTH` | Sets active indicator visibility mode (desktop widget, tray icon, or both). |
 | `/BG=` | `AUTO` \| `NONE` \| `DARK` \| `LIGHT` | `AUTO` | Sets widget background style (`AUTO` follows Windows system theme). |
 | `/OPACITY=` | `0`–`100` | `62` | Sets backdrop pill opacity percentage. |
 | `/SCALE=` | `50`–`250` | `100` | Sets desktop widget scale percentage. |
 | `/LOCK` \| `/UNLOCK` | — | Unlocked | Locks or unlocks desktop widget dragging position. |
+| `/SHOWSPEED=` | `ON` \| `OFF` | `OFF` | Shows live transfer speed (`MB/s`) beneath the desktop widget label during sync. |
+| `/SHOWETA=` | `ON` \| `OFF` | `OFF` | Shows dynamic transfer ETA beneath the desktop widget label during sync. |
 | `/SHUTDOWNGUARD=` | `ON` \| `OFF` | `ON` | Enables or disables shutdown/logoff blocking while local files remain dirty. |
 | `/NOTIFICATIONS=` | `ON` \| `OFF` | `ON` | Enables or disables tray transition toast notifications. |
 | `/PATH=` | `<UNC Prefix>` | Auto-detect | Restricts monitoring to a specific UNC root (supports `%USERNAME%`, etc.). |
-| `/POLL=` | `2`–`60` | `3` | Sets idle WMI poll interval in seconds. |
-| `/CONFLICT=` | `LOG` \| `LATEST` \| `LOCAL` \| `REMOTE` | `LOG` | Sets COM sync conflict resolution policy (`LOG` defers to Sync Center). |
+| `/POLL=` | `2`–`60` | `5` | Sets base WMI poll interval in seconds (backs off automatically to `15`–`30s` when idle with COM events). |
+| `/CONFLICT=` | `LOG` \| `LATEST` \| `LOCAL` \| `REMOTE` \| `KEEPALL` | `LOG` | Sets COM sync conflict resolution policy (`LOG` defers to Sync Center). |
 | `/DIR=` | `<Directory Path>` | `C:\Program Files\SyncCrest` | Overrides installation destination folder. |
 | `/NOSTARTUP` | — | Enabled | Skips adding the all-users `HKLM\...\Run` logon startup entry. |
 | `/NOSHORTCUT` | — | Enabled | Skips creating Start Menu shortcuts under `All Users`. |
@@ -98,7 +103,7 @@ When working over VPNs, Windows automatically shifts redirected folders into **S
 **Example unattended enterprise install:**
 
 ```powershell
-SyncCrest-Setup-1.0.0.exe /S /DISPLAY=BOTH /BG=AUTO /SHUTDOWNGUARD=ON /NOTIFICATIONS=ON /CONFLICT=LATEST /POLL=3
+SyncCrest-Setup-1.1.0.exe /S /DISPLAY=BOTH /BG=AUTO /SHUTDOWNGUARD=ON /NOTIFICATIONS=ON /CONFLICT=LATEST /POLL=5
 ```
 
 ---
@@ -109,7 +114,7 @@ SyncCrest loads configuration with a 4-tier enterprise cascade (later tiers over
 
 ```text
 1. HKLM\Software\SyncCrest              (Machine defaults set by admin / installer)
-2. HKCU\Software\SyncCrest              (Per-user overrides from Settings UI)
+2. HKCU\Software\SyncCrest              (Per-user overrides from Settings UI or /USERPREFS)
 3. HKLM\Software\Policies\SyncCrest     (Machine GPO enforcement)
 4. HKCU\Software\Policies\SyncCrest     (User GPO enforcement)
 ```
@@ -119,7 +124,7 @@ Ready-to-import Group Policy templates are included in [`deploy/admx/`](deploy/a
 * [`deploy/admx/SyncCrest.admx`](deploy/admx/SyncCrest.admx)
 * [`deploy/admx/en-US/SyncCrest.adml`](deploy/admx/en-US/SyncCrest.adml)
 
-Copy both into `%SystemRoot%\PolicyDefinitions\` (or your domain Central Store `\\<domain>\SYSVOL\<domain>\Policies\PolicyDefinitions\`) to configure Display Mode, Theme Style, Opacity/Radius/Scale/Thickness, Lock Position, UNC Filter Path, Poll Interval, Auto-Sync/Shutdown Guard/Notifications, and Conflict Policy centrally.
+Copy both into `%SystemRoot%\PolicyDefinitions\` (or your domain Central Store `\\<domain>\SYSVOL\<domain>\Policies\PolicyDefinitions\`) to configure Display Mode, Theme Style, Opacity/Radius/Scale/Thickness, Desktop Speed/ETA Tags, Lock Position, UNC Filter Path, Poll Interval, Auto-Sync/Shutdown Guard/Notifications, and Conflict Policy centrally.
 
 ---
 
@@ -136,7 +141,7 @@ Query live Offline Files state directly from automation scripts, Intune remediat
 ```json
 {
   "app": "SyncCrest",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "state": "synced",
   "statusText": "Synced",
   "cscEnabled": true,
@@ -144,11 +149,14 @@ Query live Offline Files state directly from automation scripts, Intune remediat
   "connectMode": "online",
   "serverReachable": true,
   "totalItems": 10,
+  "totalPendingCount": 0,
   "dirtyCount": 0,
   "sparseCount": 0,
   "conflictCount": 0,
   "localDirtyBytes": 0,
   "remoteDirtyBytes": 0,
+  "transferBytesPerSec": 0,
+  "transferEtaSeconds": -1,
   "shutdownBlocked": false,
   "monitoredShares": [
     "\\\\fileserver\\RedirectedFolders\\alex"
@@ -186,13 +194,18 @@ Outputs are generated into `dist/`:
 
 * `dist/SyncCrest.exe` — Main desktop &amp; tray monitor executable
 * `dist/Uninstall.exe` — Standalone GUI/silent uninstaller (`/S` supported)
-* `dist/SyncCrest-Setup-1.0.0.exe` — Self-contained installer embedding both payloads as `RCDATA` resources
+* `dist/SyncCrest-Setup-1.1.0.exe` — Self-contained installer embedding both payloads as `RCDATA` resources
 
 ---
 
-## WinGet Distribution Note
+## WinGet Distribution &amp; Automated Releases
 
-To publish SyncCrest on the Windows Package Manager community repository (`microsoft/winget-pkgs`), generate three manifest YAML files (`TylerHats.SyncCrest.yaml`, `TylerHats.SyncCrest.installer.yaml`, and `TylerHats.SyncCrest.locale.en-US.yaml`) referencing the tagged `SyncCrest-Setup-1.0.0.exe` release asset URL, its SHA-256 hash (`dist/SHA256SUMS.txt`), and silent switches (`/S`), validate with `wingetcreate` / `winget validate`, and submit a pull request to `microsoft/winget-pkgs`.
+This repository includes [`.github/workflows/winget-release.yml`](.github/workflows/winget-release.yml), using `vedantmgoyal9/winget-releaser@v2` to open pull requests to `microsoft/winget-pkgs` for `TylerHats.SyncCrest` whenever a full non-draft release is published (or via manual **Run workflow** dispatch):
+
+1. Create a classic GitHub Personal Access Token (`public_repo` scope) and store it as repository secret **`WINGET_TOKEN`**.
+2. Publish a full GitHub Release attaching `SyncCrest-Setup-<version>.exe` (or trigger the **Publish WinGet Package** workflow manually with a release tag such as `v1.1.0`).
+
+*(If `WINGET_TOKEN` is not configured, the workflow logs a notice and exits cleanly without failing the release.)*
 
 ---
 

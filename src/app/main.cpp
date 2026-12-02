@@ -15,6 +15,7 @@
 
 #include "../common/app_info.h"
 #include "../common/csc_helper.h"
+#include "../common/theme_helper.h"
 #include "details_dialog.h"
 #include "renderer.h"
 #include "settings.h"
@@ -178,7 +179,7 @@ VOID WINAPI IpInterfaceChangeCallback(PVOID callerContext, PVOID, DWORD) {
 void RegisterNetworkChangeListener(HWND hwnd) {
     typedef DWORD(WINAPI *PFN_NotifyIpInterfaceChange)(
         ADDRESS_FAMILY, PVOID, PVOID, BOOLEAN, PHANDLE);
-    HMODULE mod = LoadLibraryW(L"iphlpapi.dll");
+    HMODULE mod = LoadSystemLibrary(L"iphlpapi.dll");
     if (!mod) return;
 
     PFN_NotifyIpInterfaceChange pNotify = nullptr;
@@ -306,6 +307,10 @@ void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, 
     }
 }
 
+WidgetPixelSize CurrentWidgetPixelSize() {
+    return ComputeWidgetPixelSize(g_app.settings, g_app.dpi, !g_app.curFrame.transferTagText.empty());
+}
+
 void ClampCoordinatesToVirtualScreen(int &x, int &y, int w, int h) {
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -325,28 +330,115 @@ void ClampCoordinatesToVirtualScreen(int &x, int &y, int w, int h) {
     y = (std::max)(minY, (std::min)(maxY, y));
 }
 
-void DetermineInitialPosition() {
-    WidgetPixelSize sz = ComputeWidgetPixelSize(g_app.settings, g_app.dpi);
+RECT GetWorkAreaForRect(const RECT &rc) {
+    HMONITOR mon = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        return mi.rcWork;
+    }
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    return work;
+}
+
+void CaptureEdgeAnchorFromCurrentPos() {
+    WidgetPixelSize sz = CurrentWidgetPixelSize();
+    RECT rc{g_app.winX, g_app.winY, g_app.winX + sz.width, g_app.winY + sz.height};
+    RECT work = GetWorkAreaForRect(rc);
+
+    int distLeft = g_app.winX - work.left;
+    int distRight = work.right - (g_app.winX + sz.width);
+    int distTop = g_app.winY - work.top;
+    int distBottom = work.bottom - (g_app.winY + sz.height);
+
+    bool anchorR = (distRight <= distLeft);
+    bool anchorB = (distBottom <= distTop);
+    int rawOffX = anchorR ? distRight : distLeft;
+    int rawOffY = anchorB ? distBottom : distTop;
+
+    g_app.settings.hasAnchor = true;
+    g_app.settings.anchorRight = anchorR;
+    g_app.settings.anchorBottom = anchorB;
+    g_app.settings.anchorOffsetX =
+        (std::max)(0, MulDiv(rawOffX, 96, static_cast<int>(g_app.dpi)));
+    g_app.settings.anchorOffsetY =
+        (std::max)(0, MulDiv(rawOffY, 96, static_cast<int>(g_app.dpi)));
+    g_app.settings.hasSavedPos = true;
+    g_app.settings.posX = g_app.winX;
+    g_app.settings.posY = g_app.winY;
+}
+
+void ApplyAnchoredPosition() {
+    WidgetPixelSize sz = CurrentWidgetPixelSize();
+    RECT work{};
+    if (g_app.settings.hasSavedPos) {
+        POINT pt{g_app.settings.posX, g_app.settings.posY};
+        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+            work = mi.rcWork;
+        } else {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        }
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    }
+
+    if (g_app.settings.hasAnchor) {
+        int offX = MulDiv((std::max)(0, g_app.settings.anchorOffsetX),
+                          static_cast<int>(g_app.dpi), 96);
+        int offY = MulDiv((std::max)(0, g_app.settings.anchorOffsetY),
+                          static_cast<int>(g_app.dpi), 96);
+        int x = g_app.settings.anchorRight ? (work.right - sz.width - offX) : (work.left + offX);
+        int y = g_app.settings.anchorBottom ? (work.bottom - sz.height - offY) : (work.top + offY);
+        ClampCoordinatesToVirtualScreen(x, y, sz.width, sz.height);
+        g_app.winX = x;
+        g_app.winY = y;
+        g_app.settings.posX = x;
+        g_app.settings.posY = y;
+        return;
+    }
 
     if (g_app.settings.hasSavedPos) {
         int x = g_app.settings.posX;
         int y = g_app.settings.posY;
-        RECT rc{x, y, x + sz.width, y + sz.height};
-        if (MonitorFromRect(&rc, MONITOR_DEFAULTTONULL) != nullptr) {
-            g_app.winX = x;
-            g_app.winY = y;
-            return;
-        }
         ClampCoordinatesToVirtualScreen(x, y, sz.width, sz.height);
         g_app.winX = x;
         g_app.winY = y;
+        CaptureEdgeAnchorFromCurrentPos();
         return;
     }
 
     g_app.winX = work.right - sz.width - MulDiv(36, static_cast<int>(g_app.dpi), 96);
     g_app.winY = work.top + MulDiv(28, static_cast<int>(g_app.dpi), 96);
+    CaptureEdgeAnchorFromCurrentPos();
+}
+
+void DetermineInitialPosition() {
+    ApplyAnchoredPosition();
+}
+
+bool UpdateTransferTagAndReposition(const SyncSnapshot &snap) {
+    bool activeTransfer = !snap.paused &&
+                          (snap.state == SyncVisualState::Uploading ||
+                           snap.state == SyncVisualState::CatchingUp);
+    std::wstring nextTag;
+    if (activeTransfer && (g_app.settings.showTransferSpeed || g_app.settings.showTransferEta)) {
+        nextTag = BuildTransferTagText(g_app.settings.showTransferSpeed,
+                                       g_app.settings.showTransferEta,
+                                       snap.transferBytesPerSec, snap.transferEtaSeconds);
+    }
+
+    bool hadTag = !g_app.curFrame.transferTagText.empty();
+    bool hasTag = !nextTag.empty();
+    g_app.curFrame.transferTagText = nextTag;
+    if (hadTag != hasTag) {
+        ApplyAnchoredPosition();
+        return true;
+    }
+    return false;
 }
 
 void RefreshTooltip() {
@@ -573,6 +665,7 @@ void ApplySnapshotToAnimationTargets(const SyncSnapshot &snap) {
     g_app.curFrame.hasConflicts = snap.hasConflicts;
     g_app.curFrame.conflictCount = snap.conflictCount;
     g_app.curFrame.statusText = snap.statusText;
+    bool posUpdated = UpdateTransferTagAndReposition(snap);
 
     RefreshTooltip();
     UpdateShutdownBlockReasonFromSnapshot(snap);
@@ -586,7 +679,7 @@ void ApplySnapshotToAnimationTargets(const SyncSnapshot &snap) {
     }
 
     EnsureAnimTimer();
-    RenderNow(false);
+    RenderNow(posUpdated);
 }
 
 void StepAnimation() {
@@ -611,7 +704,12 @@ void StepAnimation() {
 }
 
 void OpenSyncCenter() {
-    ShellExecuteW(nullptr, L"open", L"mobsync.exe", nullptr, nullptr, SW_SHOWNORMAL);
+    wchar_t sysDir[MAX_PATH]{};
+    UINT n = GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
+    if (n > 0 && n < ARRAYSIZE(sysDir)) {
+        std::wstring exe = std::wstring(sysDir) + L"\\mobsync.exe";
+        ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
 }
 
 void OpenOrFocusSettings() {
@@ -649,6 +747,38 @@ void TogglePauseSync() {
     }
     bool nextPaused = !g_app.monitor.IsPaused();
     g_app.monitor.SetPaused(nextPaused);
+
+    SyncSnapshot opt = g_app.latestSnap;
+    opt.paused = nextPaused;
+    if (nextPaused) {
+        opt.syncRunning = false;
+        opt.manualSyncRunning = false;
+        opt.state = SyncVisualState::Paused;
+        opt.leftFill = 1.0f;
+        if (opt.dirtyCount > 0) {
+            opt.statusText = g_app.settings.showCount
+                                 ? (L"Paused (" + std::to_wstring(opt.dirtyCount) + L")")
+                                 : L"Paused";
+        } else {
+            opt.rightFill = 1.0f;
+            opt.statusText = L"Paused";
+        }
+    } else {
+        if (opt.dirtyCount > 0) {
+            opt.state = opt.serverReachable ? SyncVisualState::Uploading
+                                            : SyncVisualState::OfflineWaiting;
+            opt.statusText = opt.serverReachable ? L"Resuming..." : L"Waiting for VPN";
+        } else if (opt.hasConflicts) {
+            opt.state = SyncVisualState::Conflict;
+            opt.statusText = g_app.settings.showCount
+                                 ? (L"Conflict (" + std::to_wstring(opt.conflictCount) + L")")
+                                 : L"Sync Conflict";
+        } else {
+            opt.state = SyncVisualState::Synced;
+            opt.statusText = L"Checking...";
+        }
+    }
+    ApplySnapshotToAnimationTargets(opt);
 }
 
 void TriggerSyncNow() {
@@ -683,6 +813,8 @@ void ShowAboutDialog() {
 }
 
 void ShowContextMenu(POINT screenPt) {
+    RefreshDarkModeMenuThemes();
+    AllowDarkModeForWindowSafe(g_app.hwnd, IsSystemAppsDarkTheme());
     HMENU menu = CreatePopupMenu();
     if (!menu) {
         return;
@@ -782,17 +914,26 @@ SyncSnapshot MakeDemoSnapshotForName(const std::wstring &name, bool includeSampl
         s.state = SyncVisualState::CatchingUp;
         s.leftFill = 0.25f;
         s.rightFill = 1.0f;
+        s.remoteDirtyBytes = 104300000LL;
+        s.transferBytesPerSec = 8.2 * 1024.0 * 1024.0;
+        s.transferEtaSeconds = 84.0;
         s.statusText = L"Catching up...";
     } else if (_wcsicmp(name.c_str(), L"catching_up_2") == 0 ||
                _wcsicmp(name.c_str(), L"catching_up") == 0) {
         s.state = SyncVisualState::CatchingUp;
         s.leftFill = 0.58f;
         s.rightFill = 1.0f;
+        s.remoteDirtyBytes = 58200000LL;
+        s.transferBytesPerSec = 10.5 * 1024.0 * 1024.0;
+        s.transferEtaSeconds = 36.0;
         s.statusText = L"Catching up...";
     } else if (_wcsicmp(name.c_str(), L"catching_up_3") == 0) {
         s.state = SyncVisualState::CatchingUp;
         s.leftFill = 0.86f;
         s.rightFill = 1.0f;
+        s.remoteDirtyBytes = 14800000LL;
+        s.transferBytesPerSec = 11.1 * 1024.0 * 1024.0;
+        s.transferEtaSeconds = 8.0;
         s.statusText = L"Catching up...";
     } else if (_wcsicmp(name.c_str(), L"uploading_1") == 0 ||
                _wcsicmp(name.c_str(), L"uploading") == 0) {
@@ -800,29 +941,35 @@ SyncSnapshot MakeDemoSnapshotForName(const std::wstring &name, bool includeSampl
         s.leftFill = 1.0f;
         s.rightFill = 0.24f;
         s.dirtyCount = 4;
-        s.localDirtyBytes = 12 * 1024 * 1024;
+        s.localDirtyBytes = 520LL * 1024 * 1024;
+        s.transferBytesPerSec = 12.4 * 1024.0 * 1024.0;
+        s.transferEtaSeconds = 42.0;
         s.statusText = L"Uploading (4)";
     } else if (_wcsicmp(name.c_str(), L"uploading_2") == 0) {
         s.state = SyncVisualState::Uploading;
         s.leftFill = 1.0f;
         s.rightFill = 0.62f;
         s.dirtyCount = 2;
-        s.localDirtyBytes = 5 * 1024 * 1024;
+        s.localDirtyBytes = 266LL * 1024 * 1024;
+        s.transferBytesPerSec = 14.8 * 1024.0 * 1024.0;
+        s.transferEtaSeconds = 18.0;
         s.statusText = L"Uploading (2)";
     } else if (_wcsicmp(name.c_str(), L"uploading_3") == 0) {
         s.state = SyncVisualState::Uploading;
         s.leftFill = 1.0f;
         s.rightFill = 0.85f;
         s.dirtyCount = 1;
-        s.localDirtyBytes = 1536 * 1024;
+        s.localDirtyBytes = 38LL * 1024 * 1024;
+        s.transferBytesPerSec = 9.6 * 1024.0 * 1024.0;
+        s.transferEtaSeconds = 4.0;
         s.statusText = L"Uploading (1)";
     } else if (_wcsicmp(name.c_str(), L"conflict") == 0) {
         s.state = SyncVisualState::Conflict;
         s.leftFill = 1.0f;
         s.rightFill = 1.0f;
-        s.conflictCount = 2;
+        s.conflictCount = 3;
         s.hasConflicts = true;
-        s.statusText = L"Conflict (2)";
+        s.statusText = L"Conflict (3)";
     } else if (_wcsicmp(name.c_str(), L"paused") == 0) {
         s.state = SyncVisualState::Paused;
         s.leftFill = 1.0f;
@@ -850,21 +997,33 @@ SyncSnapshot MakeDemoSnapshotForName(const std::wstring &name, bool includeSampl
         if (s.hasConflicts || includeSampleRows) {
             s.pendingItems.push_back({
                 L"\\\\fileserver\\RedirectedFolders\\alex\\Documents\\Q4-Budget.xlsx",
-                PendingItemKind::Conflict, 2412000});
+                PendingItemKind::Conflict, 2412000, DescribeConflictSyncState(12), 12});
+            s.pendingItems.push_back({
+                L"\\\\fileserver\\RedirectedFolders\\alex\\Documents\\Notes-Archive.txt",
+                PendingItemKind::Conflict, 128400, DescribeConflictSyncState(15), 15});
+            s.pendingItems.push_back({
+                L"\\\\fileserver\\RedirectedFolders\\alex\\Desktop\\Marketing-Assets",
+                PendingItemKind::Conflict, 0, DescribeConflictSyncState(1), 1});
         }
         if (s.dirtyCount > 0 || includeSampleRows) {
             s.pendingItems.push_back({
                 L"\\\\fileserver\\RedirectedFolders\\alex\\Documents\\Client-Proposal.docx",
-                PendingItemKind::PendingUpload, 4820000});
+                PendingItemKind::PendingUpload, 4820000, L"", 0});
             s.pendingItems.push_back({
                 L"\\\\fileserver\\RedirectedFolders\\alex\\Desktop\\Site-Diagram.pdf",
-                PendingItemKind::PendingUpload, 1650000});
+                PendingItemKind::PendingUpload, 1650000, L"", 0});
+        }
+        if (includeSampleRows) {
+            s.pendingItems.push_back({
+                L"\\\\fileserver\\RedirectedFolders\\alex\\Documents\\Handbook-v4.pdf",
+                PendingItemKind::PendingDownload, 3190000, L"", 0});
         }
     }
     if (includeSampleRows && s.conflictCount == 0) {
-        s.conflictCount = 1;
+        s.conflictCount = 3;
         s.dirtyCount = (std::max)(s.dirtyCount, 2);
     }
+    s.totalPendingCount = static_cast<int>(s.pendingItems.size());
     s.tooltipText = L"SyncCrest Demo Preview";
     return s;
 }
@@ -910,6 +1069,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     switch (msg) {
         case WM_CREATE: {
             g_app.hwnd = hwnd;
+            AllowDarkModeForWindowSafe(hwnd, IsSystemAppsDarkTheme());
             g_app.dpi = GetWindowDpiSafe(hwnd);
             DetermineInitialPosition();
 
@@ -1009,7 +1169,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 if (g_app.dragMoved) {
                     int nx = g_app.dragStartWin.x + dx;
                     int ny = g_app.dragStartWin.y + dy;
-                    WidgetPixelSize sz = ComputeWidgetPixelSize(g_app.settings, g_app.dpi);
+                    WidgetPixelSize sz = CurrentWidgetPixelSize();
                     ClampCoordinatesToVirtualScreen(nx, ny, sz.width, sz.height);
                     g_app.winX = nx;
                     g_app.winY = ny;
@@ -1029,9 +1189,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 g_app.trackingClick = false;
                 ReleaseCapture();
                 if (wasMoved && !g_app.settings.lockPosition) {
-                    g_app.settings.hasSavedPos = true;
-                    g_app.settings.posX = g_app.winX;
-                    g_app.settings.posY = g_app.winY;
+                    CaptureEdgeAnchorFromCurrentPos();
                     SaveSettings(g_app.settings);
                 } else {
                     OpenOrFocusDetails();
@@ -1045,9 +1203,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             if (g_app.trackingClick) {
                 g_app.trackingClick = false;
                 if (g_app.dragMoved && !g_app.settings.lockPosition) {
-                    g_app.settings.hasSavedPos = true;
-                    g_app.settings.posX = g_app.winX;
-                    g_app.settings.posY = g_app.winY;
+                    CaptureEdgeAnchorFromCurrentPos();
                     SaveSettings(g_app.settings);
                 }
             }
@@ -1110,7 +1266,15 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
         case WM_SETTINGCHANGE: {
             if (lParam && _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
+                RefreshDarkModeMenuThemes();
+                AllowDarkModeForWindowSafe(hwnd, IsSystemAppsDarkTheme());
                 RenderNow(false);
+                if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
+                    SendMessageW(g_app.settingsHwnd, WM_SETTINGCHANGE, wParam, lParam);
+                }
+                if (g_app.detailsHwnd && IsWindow(g_app.detailsHwnd)) {
+                    SendMessageW(g_app.detailsHwnd, WM_SETTINGCHANGE, wParam, lParam);
+                }
             }
             return 0;
         }
@@ -1152,8 +1316,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
         case WM_DISPLAYCHANGE: {
             g_app.dpi = GetWindowDpiSafe(hwnd);
-            WidgetPixelSize sz = ComputeWidgetPixelSize(g_app.settings, g_app.dpi);
-            ClampCoordinatesToVirtualScreen(g_app.winX, g_app.winY, sz.width, sz.height);
+            ApplyAnchoredPosition();
             RenderNow(true);
             EnforceDesktopZOrder();
             return 0;
@@ -1161,10 +1324,14 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
         case WM_DPICHANGED: {
             g_app.dpi = HIWORD(wParam) ? HIWORD(wParam) : GetWindowDpiSafe(hwnd);
-            const auto *suggested = reinterpret_cast<const RECT *>(lParam);
-            if (suggested) {
-                g_app.winX = suggested->left;
-                g_app.winY = suggested->top;
+            if (g_app.settings.hasAnchor) {
+                ApplyAnchoredPosition();
+            } else {
+                const auto *suggested = reinterpret_cast<const RECT *>(lParam);
+                if (suggested) {
+                    g_app.winX = suggested->left;
+                    g_app.winY = suggested->top;
+                }
             }
             RenderNow(true);
             return 0;
@@ -1196,18 +1363,79 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         }
 
+        case WM_APP_DETAILS_RESOLVE_CONFLICTS: {
+            auto *req = reinterpret_cast<PendingResolveJob *>(lParam);
+            if (req) {
+                if (!g_app.demoMode) {
+                    g_app.monitor.ResolveConflicts(req->paths, req->policy);
+                } else {
+                    SyncSnapshot snap = g_app.latestSnap;
+                    bool checkSafe = (req->policy == CONFLICT_KEEP_LATEST ||
+                                      req->policy == CONFLICT_KEEP_ALL);
+                    snap.pendingItems.erase(
+                        std::remove_if(
+                            snap.pendingItems.begin(), snap.pendingItems.end(),
+                            [&](const PendingFileItem &it) {
+                                if (it.kind != PendingItemKind::Conflict) {
+                                    return false;
+                                }
+                                if (checkSafe && !IsConflictSafeForKeepLatest(it.syncState)) {
+                                    return false;
+                                }
+                                for (const auto &rp : req->paths) {
+                                    if (EqualsInsensitive(it.path, rp)) {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }),
+                        snap.pendingItems.end());
+
+                    int remainingConf = 0;
+                    for (const auto &it : snap.pendingItems) {
+                        if (it.kind == PendingItemKind::Conflict) {
+                            ++remainingConf;
+                        }
+                    }
+                    snap.conflictCount = remainingConf;
+                    snap.hasConflicts = (remainingConf > 0);
+                    snap.totalPendingCount = static_cast<int>(snap.pendingItems.size());
+                    if (!snap.paused && snap.dirtyCount == 0) {
+                        if (remainingConf > 0) {
+                            snap.state = SyncVisualState::Conflict;
+                            snap.statusText = g_app.settings.showCount
+                                                  ? (L"Conflict (" +
+                                                     std::to_wstring(remainingConf) + L")")
+                                                  : L"Sync Conflict";
+                        } else {
+                            snap.state = SyncVisualState::Synced;
+                            snap.statusText = L"Synced";
+                        }
+                    }
+                    ApplySnapshotToAnimationTargets(snap);
+                }
+                delete req;
+            }
+            return 0;
+        }
+
         case WM_APP_SETTINGS_PREVIEW: {
             auto *incoming = reinterpret_cast<AppSettings *>(lParam);
             if (incoming) {
                 incoming->hasSavedPos = g_app.settings.hasSavedPos;
                 incoming->posX = g_app.settings.posX;
                 incoming->posY = g_app.settings.posY;
+                incoming->hasAnchor = g_app.settings.hasAnchor;
+                incoming->anchorRight = g_app.settings.anchorRight;
+                incoming->anchorBottom = g_app.settings.anchorBottom;
+                incoming->anchorOffsetX = g_app.settings.anchorOffsetX;
+                incoming->anchorOffsetY = g_app.settings.anchorOffsetY;
                 g_app.settings = *incoming;
                 delete incoming;
 
                 g_app.settings.Clamp();
-                WidgetPixelSize sz = ComputeWidgetPixelSize(g_app.settings, g_app.dpi);
-                ClampCoordinatesToVirtualScreen(g_app.winX, g_app.winY, sz.width, sz.height);
+                UpdateTransferTagAndReposition(g_app.latestSnap);
+                ApplyAnchoredPosition();
                 ApplyDisplayModeVisibility();
                 UpdateShutdownBlockReasonFromSnapshot(g_app.latestSnap);
 
@@ -1222,11 +1450,12 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
 
         case WM_APP_SETTINGS_RESET_POS: {
-            WidgetPixelSize sz = ComputeWidgetPixelSize(g_app.settings, g_app.dpi);
-            RECT work{};
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-            g_app.winX = work.right - sz.width - MulDiv(36, static_cast<int>(g_app.dpi), 96);
-            g_app.winY = work.top + MulDiv(28, static_cast<int>(g_app.dpi), 96);
+            g_app.settings.hasAnchor = true;
+            g_app.settings.anchorRight = true;
+            g_app.settings.anchorBottom = false;
+            g_app.settings.anchorOffsetX = 36;
+            g_app.settings.anchorOffsetY = 28;
+            ApplyAnchoredPosition();
             g_app.settings.hasSavedPos = true;
             g_app.settings.posX = g_app.winX;
             g_app.settings.posY = g_app.winY;
@@ -1313,6 +1542,9 @@ void WriteStdoutUtf8(const std::string &data) {
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     using namespace synccrest;
+
+    HardenProcessDllSearchPath();
+    InitDarkModeMenuSupport();
 
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);

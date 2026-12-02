@@ -78,6 +78,26 @@
       </elements>
     </policy>
 
+    <policy name="POL_TransferTelemetry"
+            class="Both"
+            displayName="$(string.POL_TransferTelemetry)"
+            explainText="$(string.POL_TransferTelemetry_Help)"
+            presentation="$(presentation.POL_TransferTelemetry)"
+            key="Software\Policies\SyncCrest">
+      <parentCategory ref="CAT_SyncCrest" />
+      <supportedOn ref="windows:SUPPORTED_WindowsVista" />
+      <elements>
+        <boolean id="ELEM_ShowTransferSpeed" valueName="ShowTransferSpeed">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+        <boolean id="ELEM_ShowTransferEta" valueName="ShowTransferEta">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+      </elements>
+    </policy>
+
     <policy name="POL_LockPosition"
             class="Both"
             displayName="$(string.POL_LockPosition)"
@@ -165,6 +185,9 @@
           </item>
           <item displayName="$(string.ConflictKeepRemote)">
             <value><decimal value="3" /></value>
+          </item>
+          <item displayName="$(string.ConflictKeepAll)">
+            <value><decimal value="4" /></value>
           </item>
         </enum>
       </elements>

@@ -199,6 +199,48 @@ static void TestPausedAndConflictCues() {
     assert(c2.statusText == L"Sync Conflict");
 }
 
+static void TestTransferRateAndDynamicEta() {
+    TransferRateEstimator est;
+    // Initial sample establishes baseline with no speed/ETA yet
+    auto e0 = est.Update(1, 100LL * 1024 * 1024, 1000);
+    assert(e0.bytesPerSec == 0.0);
+    assert(e0.etaSeconds < 0.0);
+
+    // 10 MB transferred in 1.0s -> 10 MB/s, ~9s remaining
+    auto e1 = est.Update(1, 90LL * 1024 * 1024, 2000);
+    assert(e1.bytesPerSec > 9.5 * 1024 * 1024 && e1.bytesPerSec < 10.5 * 1024 * 1024);
+    assert(e1.etaSeconds > 8.5 && e1.etaSeconds < 9.5);
+
+    assert(FormatTransferSpeedMbps(12.4 * 1024 * 1024) == L"12.4 MB/s");
+    assert(FormatTransferSpeedMbps(10240.0) == L"<0.1 MB/s");
+    assert(FormatDynamicEta(42.0) == L"42s");
+    assert(FormatDynamicEta(252.0) == L"4m 12s");
+    assert(FormatDynamicEta(300.0) == L"5m");
+    assert(FormatDynamicEta(4325.0) == L"1h 12m 5s");
+    assert(FormatDynamicEta(43200.0) == L"12h 0m");
+
+    assert(BuildTransferTagText(false, false, 10e6, 30.0).empty());
+    assert(BuildTransferTagText(true, false, 10.0 * 1024 * 1024, 30.0) == L"10.0 MB/s");
+    assert(BuildTransferTagText(false, true, 10.0 * 1024 * 1024, 95.0) == L"ETA 1m 35s");
+    assert(BuildTransferTagText(true, true, 10.0 * 1024 * 1024, 42.0) == L"10.0 MB/s \u2022 42s");
+
+    // Direction change or reset clears state
+    est.Reset();
+    auto e2 = est.Update(2, 50LL * 1024 * 1024, 3000);
+    assert(e2.bytesPerSec == 0.0);
+}
+
+static void TestConflictSubtypesAndSafety() {
+    assert(std::wstring(DescribeConflictSyncState(12)) == L"Modified Both");
+    assert(std::wstring(DescribeConflictSyncState(15)) == L"Deleted on Server");
+    assert(std::wstring(DescribeConflictSyncState(36)) == L"Deleted Locally");
+    assert(std::wstring(DescribeConflictSyncState(1)) == L"File vs Folder");
+    assert(IsConflictSafeForKeepLatest(12) == true);
+    assert(IsConflictSafeForKeepLatest(15) == false);
+    assert(IsConflictSafeForKeepLatest(36) == false);
+    assert(IsConflictSafeForKeepLatest(1) == false);
+}
+
 int main() {
     TestPathHelpers();
     TestCscDisabledAndNoShares();
@@ -206,6 +248,8 @@ int main() {
     TestCatchingUpYellowArcBehavior();
     TestByteBasedUploadAndDownloadProgress();
     TestPausedAndConflictCues();
+    TestTransferRateAndDynamicEta();
+    TestConflictSubtypesAndSafety();
     std::cout << "All sync_logic unit tests passed!" << std::endl;
     return 0;
 }

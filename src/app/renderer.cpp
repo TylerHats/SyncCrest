@@ -95,11 +95,15 @@ UINT GetWindowDpiSafe(HWND hwnd) {
     return GetDpiForWindowCompat(hwnd);
 }
 
-WidgetPixelSize ComputeWidgetPixelSize(const AppSettings &settings, UINT dpi) {
+WidgetPixelSize ComputeWidgetPixelSize(const AppSettings &settings, UINT dpi,
+                                       bool hasTransferTag) {
     const float kScale = (static_cast<float>(settings.scalePercent) / 100.0f) *
                          (static_cast<float>(dpi) / 96.0f);
     const float baseW = 136.0f;
-    const float baseH = settings.showLabel ? 108.0f : 82.0f;
+    float baseH = settings.showLabel ? 108.0f : 82.0f;
+    if (settings.showLabel && hasTransferTag) {
+        baseH += 16.0f;
+    }
 
     WidgetPixelSize sz;
     sz.width = (std::max)(48, static_cast<int>(std::lround(baseW * kScale)));
@@ -145,7 +149,8 @@ bool RenderWidgetToLayeredWindow(HWND hwnd, const AppSettings &settings,
         return false;
     }
 
-    WidgetPixelSize px = ComputeWidgetPixelSize(settings, dpi);
+    const bool hasTag = !frame.transferTagText.empty();
+    WidgetPixelSize px = ComputeWidgetPixelSize(settings, dpi, hasTag);
     const float kScale = (static_cast<float>(settings.scalePercent) / 100.0f) *
                          (static_cast<float>(dpi) / 96.0f);
     const int effBg = ResolveEffectiveBgStyle(settings.bgStyle);
@@ -286,12 +291,13 @@ bool RenderWidgetToLayeredWindow(HWND hwnd, const AppSettings &settings,
             DrawConflictBadge(g, arcCenterX, innerY, 16.0f * kScale, true);
         }
 
-        // 3. Descriptive status text beneath the arc
+        // 3. Descriptive status text beneath the arc (plus optional desktop transfer speed/ETA tag)
         if (settings.showLabel && !frame.statusText.empty()) {
             const float labelTop = arcTopY + arcDiameter * 0.5f + arcThickness * 0.5f + 7.0f * kScale;
             const float labelPad = 8.0f * kScale;
             const float labelW = static_cast<float>(px.width) - labelPad * 2.0f;
-            const float labelH = static_cast<float>(px.height) - labelTop - 6.0f * kScale;
+            const float availH = static_cast<float>(px.height) - labelTop - 6.0f * kScale;
+            const float labelH = hasTag ? (std::min)(availH, 20.0f * kScale) : availH;
 
             if (labelW > 10.0f && labelH > 8.0f) {
                 bool useBlackText = false;
@@ -336,6 +342,29 @@ bool RenderWidgetToLayeredWindow(HWND hwnd, const AppSettings &settings,
                     useBlackText ? Gdiplus::Color(245, 20, 24, 31)
                                  : Gdiplus::Color(248, 248, 250, 252));
                 g.DrawString(frame.statusText.c_str(), -1, &labelFont, textRect, &fmt, &textBrush);
+
+                if (hasTag) {
+                    const float tagTop = labelTop + labelH + 1.0f * kScale;
+                    const float tagH = (std::max)(10.0f * kScale,
+                                                  static_cast<float>(px.height) - tagTop - 5.0f * kScale);
+                    Gdiplus::RectF tagRect(labelPad, tagTop, labelW, tagH);
+                    Gdiplus::Font tagFont(&family,
+                                          (std::max)(8.0f, 10.2f * kScale),
+                                          Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                    if (settings.textShadow && !useBlackText) {
+                        Gdiplus::RectF tsRect = tagRect;
+                        tsRect.X += 0.8f * kScale;
+                        tsRect.Y += 0.8f * kScale;
+                        Gdiplus::SolidBrush tsBrush(Gdiplus::Color(130, 0, 0, 0));
+                        g.DrawString(frame.transferTagText.c_str(), -1, &tagFont, tsRect, &fmt,
+                                     &tsBrush);
+                    }
+                    Gdiplus::SolidBrush tagBrush(
+                        useBlackText ? Gdiplus::Color(225, 51, 65, 85)
+                                     : Gdiplus::Color(235, 195, 208, 224));
+                    g.DrawString(frame.transferTagText.c_str(), -1, &tagFont, tagRect, &fmt,
+                                 &tagBrush);
+                }
             }
         }
     }

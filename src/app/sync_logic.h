@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cwchar>
 #include <cwctype>
 #include <string>
 
@@ -314,6 +315,221 @@ inline VisualComputation ComputeVisualMetrics(const SyncRawMetrics &m, PeakTrack
         out.statusText = L"Synced";
     }
     return out;
+}
+
+inline const wchar_t *DescribeConflictSyncState(int syncState) {
+    switch (syncState) {
+        case 11:
+        case 15:
+        case 17:
+        case 25:
+        case 29:
+        case 46:
+        case 49:
+            return L"Deleted on Server";
+        case 34:
+        case 35:
+        case 36:
+        case 37:
+        case 50:
+        case 51:
+        case 52:
+        case 53:
+            return L"Deleted Locally";
+        case 1:
+        case 3:
+        case 4:
+        case 8:
+        case 10:
+        case 13:
+        case 14:
+        case 18:
+        case 19:
+        case 22:
+        case 23:
+        case 24:
+        case 26:
+        case 27:
+        case 31:
+        case 33:
+            return L"File vs Folder";
+        case 6:
+        case 7:
+        case 9:
+        case 12:
+        case 20:
+        case 21:
+        case 28:
+        case 30:
+        case 32:
+        case 39:
+        case 44:
+            return L"Modified Both";
+        default:
+            return L"Version Conflict";
+    }
+}
+
+inline bool IsConflictSafeForKeepLatest(int syncState) {
+    switch (syncState) {
+        case 11:
+        case 15:
+        case 17:
+        case 25:
+        case 29:
+        case 46:
+        case 49:
+        case 34:
+        case 35:
+        case 36:
+        case 37:
+        case 50:
+        case 51:
+        case 52:
+        case 53:
+        case 1:
+        case 3:
+        case 4:
+        case 8:
+        case 10:
+        case 13:
+        case 14:
+        case 18:
+        case 19:
+        case 22:
+        case 23:
+        case 24:
+        case 26:
+        case 27:
+        case 31:
+        case 33:
+            return false;
+        default:
+            return true;
+    }
+}
+
+struct TransferEstimate {
+    double bytesPerSec = 0.0;
+    double etaSeconds = -1.0;
+};
+
+struct TransferRateEstimator {
+    bool initialized = false;
+    int direction = 0;  // 0=none, 1=upload, 2=download
+    int64_t prevBytes = 0;
+    uint64_t prevTickMs = 0;
+    double ewmaBytesPerSec = 0.0;
+
+    void Reset() {
+        initialized = false;
+        direction = 0;
+        prevBytes = 0;
+        prevTickMs = 0;
+        ewmaBytesPerSec = 0.0;
+    }
+
+    TransferEstimate Update(int dir, int64_t remainingBytes, uint64_t nowTickMs) {
+        if (dir == 0 || remainingBytes <= 0) {
+            Reset();
+            return TransferEstimate{};
+        }
+
+        if (!initialized || dir != direction) {
+            initialized = true;
+            direction = dir;
+            prevBytes = remainingBytes;
+            prevTickMs = nowTickMs;
+            ewmaBytesPerSec = 0.0;
+            return TransferEstimate{};
+        }
+
+        if (nowTickMs <= prevTickMs) {
+            return {ewmaBytesPerSec,
+                    (ewmaBytesPerSec > 512.0) ? (remainingBytes / ewmaBytesPerSec) : -1.0};
+        }
+
+        double dt = static_cast<double>(nowTickMs - prevTickMs) / 1000.0;
+        if (dt >= 0.4) {
+            int64_t delta = prevBytes - remainingBytes;
+            if (delta > 0) {
+                double inst = static_cast<double>(delta) / dt;
+                ewmaBytesPerSec =
+                    (ewmaBytesPerSec <= 0.0) ? inst : (0.35 * inst + 0.65 * ewmaBytesPerSec);
+            }
+            prevBytes = remainingBytes;
+            prevTickMs = nowTickMs;
+        }
+
+        double eta = (ewmaBytesPerSec > 512.0) ? (remainingBytes / ewmaBytesPerSec) : -1.0;
+        return {ewmaBytesPerSec, eta};
+    }
+};
+
+inline std::wstring FormatTransferSpeedMbps(double bytesPerSec) {
+    if (!std::isfinite(bytesPerSec) || bytesPerSec <= 0.0) {
+        return L"";
+    }
+    double mbps = bytesPerSec / (1024.0 * 1024.0);
+    wchar_t buf[32]{};
+    const size_t cap = sizeof(buf) / sizeof(buf[0]);
+    if (mbps < 0.05) {
+        return L"<0.1 MB/s";
+    }
+    if (mbps >= 100.0) {
+        std::swprintf(buf, cap, L"%.0f MB/s", mbps);
+    } else {
+        std::swprintf(buf, cap, L"%.1f MB/s", mbps);
+    }
+    return buf;
+}
+
+inline std::wstring FormatDynamicEta(double etaSeconds) {
+    if (!std::isfinite(etaSeconds) || etaSeconds < 0.0) {
+        return L"";
+    }
+    long long totalSec = static_cast<long long>(std::llround(etaSeconds));
+    if (totalSec < 1) totalSec = 1;
+
+    wchar_t buf[48]{};
+    const size_t cap = sizeof(buf) / sizeof(buf[0]);
+    if (totalSec < 60) {
+        std::swprintf(buf, cap, L"%llds", totalSec);
+    } else if (totalSec < 3600) {
+        long long m = totalSec / 60;
+        long long s = totalSec % 60;
+        if (s == 0) {
+            std::swprintf(buf, cap, L"%lldm", m);
+        } else {
+            std::swprintf(buf, cap, L"%lldm %llds", m, s);
+        }
+    } else {
+        long long h = totalSec / 3600;
+        long long m = (totalSec % 3600) / 60;
+        long long s = totalSec % 60;
+        if (h < 10 && s > 0) {
+            std::swprintf(buf, cap, L"%lldh %lldm %llds", h, m, s);
+        } else {
+            std::swprintf(buf, cap, L"%lldh %lldm", h, m);
+        }
+    }
+    return buf;
+}
+
+inline std::wstring BuildTransferTagText(bool showSpeed, bool showEta, double bytesPerSec,
+                                         double etaSeconds) {
+    std::wstring sp = showSpeed ? FormatTransferSpeedMbps(bytesPerSec) : L"";
+    std::wstring eta = showEta ? FormatDynamicEta(etaSeconds) : L"";
+    if (!sp.empty() && !eta.empty()) {
+        return sp + L" \u2022 " + eta;
+    }
+    if (!sp.empty()) {
+        return sp;
+    }
+    if (!eta.empty()) {
+        return L"ETA " + eta;
+    }
+    return L"";
 }
 
 }  // namespace synccrest

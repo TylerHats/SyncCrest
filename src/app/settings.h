@@ -27,15 +27,21 @@ enum ConflictPolicy : int {
     CONFLICT_LOG = 0,
     CONFLICT_KEEP_LATEST = 1,
     CONFLICT_KEEP_LOCAL = 2,
-    CONFLICT_KEEP_REMOTE = 3
+    CONFLICT_KEEP_REMOTE = 3,
+    CONFLICT_KEEP_ALL = 4
 };
 
 struct AppSettings {
-    // Placement & visibility
+    // Placement, visibility & edge-relative corner anchor
     int displayMode = DISPLAY_BOTH;  // 0=Both, 1=Desktop Only, 2=Tray Only
     bool hasSavedPos = false;
     int posX = 40;
     int posY = 40;
+    bool hasAnchor = true;
+    bool anchorRight = true;
+    bool anchorBottom = false;
+    int anchorOffsetX = 36;
+    int anchorOffsetY = 28;
     bool lockPosition = false;
 
     // Visual appearance
@@ -48,6 +54,8 @@ struct AppSettings {
     bool textShadow = true;
     bool showLabel = true;
     bool showCount = true;
+    bool showTransferSpeed = false;  // Desktop widget only, default OFF
+    bool showTransferEta = false;    // Desktop widget only, default OFF
 
     // Monitoring, sync & protection
     std::wstring monitoredPath;    // Blank = Auto-detect; supports %USERNAME%

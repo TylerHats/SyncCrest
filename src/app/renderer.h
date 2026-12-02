@@ -22,10 +22,12 @@ struct RenderFrameState {
     bool hasConflicts = false;
     int conflictCount = 0;
     std::wstring statusText = L"Synced";
+    std::wstring transferTagText;
 };
 
 UINT GetWindowDpiSafe(HWND hwnd);
-WidgetPixelSize ComputeWidgetPixelSize(const AppSettings &settings, UINT dpi);
+WidgetPixelSize ComputeWidgetPixelSize(const AppSettings &settings, UINT dpi,
+                                       bool hasTransferTag = false);
 uint32_t GetTargetColorForState(SyncVisualState state);
 uint32_t LerpArgb(uint32_t a, uint32_t b, float t);
 

@@ -27,6 +27,9 @@
       <string id="POL_VisualMetrics">Widget geometry and opacity</string>
       <string id="POL_VisualMetrics_Help">Configures card opacity percentage (0-100), corner radius (0-32 px), widget scale (50-250%), and arc stroke thickness (6-18 px).</string>
 
+      <string id="POL_TransferTelemetry">Desktop transfer speed and ETA overlay</string>
+      <string id="POL_TransferTelemetry_Help">Optional default-off labels rendered only on the desktop widget during active uploads or downloads showing transfer speed (MB/s) and dynamically formatted ETA (hours/minutes/seconds).</string>
+
       <string id="POL_LockPosition">Lock desktop widget position</string>
       <string id="POL_LockPosition_Help">Prevents accidental dragging of the desktop widget when enabled.</string>
 
@@ -45,6 +48,7 @@
       <string id="ConflictKeepLatest">Keep Latest Timestamp</string>
       <string id="ConflictKeepLocal">Keep Local Copy</string>
       <string id="ConflictKeepRemote">Keep Server Copy</string>
+      <string id="ConflictKeepAll">Keep Both (Rename Copy)</string>
     </stringTable>
     <presentationTable>
       <presentation id="POL_DisplayMode">
@@ -58,6 +62,10 @@
         <decimalTextBox refId="ELEM_CornerRadius" defaultValue="16">Corner radius (0-32 px):</decimalTextBox>
         <decimalTextBox refId="ELEM_ScalePercent" defaultValue="100">Widget scale (50-250%):</decimalTextBox>
         <decimalTextBox refId="ELEM_ArcThickness" defaultValue="10">Arc stroke thickness (6-18 px):</decimalTextBox>
+      </presentation>
+      <presentation id="POL_TransferTelemetry">
+        <checkBox refId="ELEM_ShowTransferSpeed" defaultChecked="false">Show transfer speed (MB/s) on desktop widget</checkBox>
+        <checkBox refId="ELEM_ShowTransferEta" defaultChecked="false">Show dynamic transfer ETA on desktop widget</checkBox>
       </presentation>
       <presentation id="POL_MonitoredPath">
         <textBox refId="ELEM_MonitoredPath">

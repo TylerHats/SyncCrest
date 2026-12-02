@@ -24,6 +24,22 @@ inline bool ResolveProc(HMODULE mod, LPCSTR name, Fn &outFn) {
     return true;
 }
 
+inline void HardenProcessDllSearchPath() {
+    typedef BOOL(WINAPI *PFN_SetDefaultDllDirectories)(DWORD);
+    PFN_SetDefaultDllDirectories fn = nullptr;
+    if (ResolveProc(GetModuleHandleW(L"kernel32.dll"), "SetDefaultDllDirectories", fn) && fn) {
+        fn(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+inline HMODULE LoadSystemLibrary(LPCWSTR dllName) {
+    HMODULE mod = LoadLibraryExW(dllName, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mod && GetLastError() == ERROR_INVALID_PARAMETER) {
+        mod = LoadLibraryW(dllName);
+    }
+    return mod;
+}
+
 inline UINT GetDpiForWindowCompat(HWND hwnd) {
     typedef UINT(WINAPI *PFN_GetDpiForWindow)(HWND);
     static PFN_GetDpiForWindow pGetDpi = []() -> PFN_GetDpiForWindow {
@@ -55,7 +71,7 @@ struct CscStatus {
 
 inline CscStatus QueryOfflineFilesStatus() {
     CscStatus status{};
-    HMODULE mod = LoadLibraryW(L"cscapi.dll");
+    HMODULE mod = LoadSystemLibrary(L"cscapi.dll");
     if (!mod) {
         status.error = GetLastError();
         return status;
@@ -86,7 +102,7 @@ inline DWORD EnableOfflineFiles(bool enable, bool *rebootRequired) {
         *rebootRequired = false;
     }
 
-    HMODULE mod = LoadLibraryW(L"cscapi.dll");
+    HMODULE mod = LoadSystemLibrary(L"cscapi.dll");
     if (!mod) {
         return GetLastError();
     }

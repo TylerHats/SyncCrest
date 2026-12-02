@@ -23,6 +23,18 @@ struct PendingFileItem {
     std::wstring path;
     PendingItemKind kind = PendingItemKind::PendingUpload;
     int64_t bytes = 0;
+    std::wstring detail;
+    int syncState = 0;
+};
+
+struct EventConflictEntry {
+    std::wstring path;
+    int syncState = 0;
+};
+
+struct PendingResolveJob {
+    std::vector<std::wstring> paths;
+    int policy = CONFLICT_LOG;
 };
 
 struct SyncSnapshot {
@@ -36,8 +48,11 @@ struct SyncSnapshot {
     int dirtyCount = 0;
     int sparseCount = 0;
     int conflictCount = 0;
+    int totalPendingCount = 0;
     int64_t localDirtyBytes = 0;
     int64_t remoteDirtyBytes = 0;
+    double transferBytesPerSec = 0.0;
+    double transferEtaSeconds = -1.0;
 
     ConnectMode connectMode = ConnectMode::Unknown;
     bool serverReachable = false;
@@ -72,6 +87,7 @@ public:
 
     void UpdateSettings(const AppSettings &settings);
     void TriggerManualSync();
+    void ResolveConflicts(const std::vector<std::wstring> &paths, int policy);
     void SetPaused(bool paused);
     bool IsPaused() const;
     void OnSystemWakeOrNetworkChange();
@@ -88,7 +104,7 @@ private:
     void RunSyncLoop();
     void PostUpdate();
     void OnComEventWake(bool networkOrReconnect, LPCWSTR conflictPathAdded = nullptr,
-                        LPCWSTR conflictPathRemoved = nullptr);
+                        LPCWSTR conflictPathRemoved = nullptr, int conflictSyncState = 0);
     void OnComSyncProgress(int completed, int total, LPCWSTR currentFile);
 
     HWND notifyHwnd_ = nullptr;
@@ -96,7 +112,9 @@ private:
     AppSettings settings_;
     SyncSnapshot snapshot_;
     PeakTracker peaks_;
-    std::vector<std::wstring> eventConflicts_;
+    TransferRateEstimator rateEstimator_;
+    std::vector<EventConflictEntry> eventConflicts_;
+    std::vector<PendingResolveJob> resolveQueue_;
 
     HANDLE stopEvent_ = nullptr;
     HANDLE pollWakeEvent_ = nullptr;
@@ -110,10 +128,14 @@ private:
     volatile LONG manualSyncRunning_ = 0;
     volatile LONG paused_ = 0;
     volatile LONG forceCheckSync_ = 0;
+    volatile LONG forceProbe_ = 1;
     volatile LONG comItemsCompleted_ = 0;
     volatile LONG comItemsTotal_ = 0;
     ULONGLONG syncStartTick_ = 0;
     ULONGLONG lastProgressWakeTick_ = 0;
+    ULONGLONG lastProbeTick_ = 0;
+    bool lastProbeReachable_ = false;
+    bool hasProbeResult_ = false;
 
     std::wstring activeSyncFile_;
     bool awaitingInitialCatchUp_ = true;
