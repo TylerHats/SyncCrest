@@ -1,0 +1,127 @@
+#pragma once
+
+#include <windows.h>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "settings.h"
+#include "sync_logic.h"
+
+namespace synccrest {
+
+constexpr UINT WM_APP_SYNC_UPDATE = WM_APP + 101;
+
+enum class PendingItemKind {
+    PendingUpload = 0,
+    Conflict,
+    PendingDownload,
+    SyncingNow
+};
+
+struct PendingFileItem {
+    std::wstring path;
+    PendingItemKind kind = PendingItemKind::PendingUpload;
+    int64_t bytes = 0;
+};
+
+struct SyncSnapshot {
+    SyncVisualState state = SyncVisualState::CatchingUp;
+    float leftFill = 0.15f;
+    float rightFill = 1.0f;
+
+    bool cscEnabled = false;
+    bool cscActive = false;
+    int totalItems = 0;
+    int dirtyCount = 0;
+    int sparseCount = 0;
+    int conflictCount = 0;
+    int64_t localDirtyBytes = 0;
+    int64_t remoteDirtyBytes = 0;
+
+    ConnectMode connectMode = ConnectMode::Unknown;
+    bool serverReachable = false;
+
+    bool syncRunning = false;
+    bool manualSyncRunning = false;
+    bool paused = false;
+    bool hasConflicts = false;
+    bool comEventsActive = false;
+    bool hasCompletedSync = false;
+    SYSTEMTIME lastSyncTime{};
+    DWORD lastSyncError = 0;
+
+    std::wstring statusText = L"Checking...";
+    std::wstring tooltipText = L"SyncCrest";
+    std::wstring detectedSharesText = L"Auto-detecting...";
+    std::wstring currentSyncFile;
+    std::vector<std::wstring> targetPaths;
+    std::vector<PendingFileItem> pendingItems;
+};
+
+class SyncMonitor {
+public:
+    SyncMonitor();
+    ~SyncMonitor();
+
+    SyncMonitor(const SyncMonitor &) = delete;
+    SyncMonitor &operator=(const SyncMonitor &) = delete;
+
+    bool Start(HWND notifyHwnd, const AppSettings &initialSettings);
+    void Stop();
+
+    void UpdateSettings(const AppSettings &settings);
+    void TriggerManualSync();
+    void SetPaused(bool paused);
+    bool IsPaused() const;
+    void OnSystemWakeOrNetworkChange();
+    SyncSnapshot GetSnapshot() const;
+
+private:
+    friend class CscEventsSink;
+    friend class CscSyncProgressSink;
+
+    static DWORD WINAPI PollThreadProc(LPVOID param);
+    static DWORD WINAPI SyncThreadProc(LPVOID param);
+
+    void RunPollLoop();
+    void RunSyncLoop();
+    void PostUpdate();
+    void OnComEventWake(bool networkOrReconnect, LPCWSTR conflictPathAdded = nullptr,
+                        LPCWSTR conflictPathRemoved = nullptr);
+    void OnComSyncProgress(int completed, int total, LPCWSTR currentFile);
+
+    HWND notifyHwnd_ = nullptr;
+    mutable CRITICAL_SECTION cs_{};
+    AppSettings settings_;
+    SyncSnapshot snapshot_;
+    PeakTracker peaks_;
+    std::vector<std::wstring> eventConflicts_;
+
+    HANDLE stopEvent_ = nullptr;
+    HANDLE pollWakeEvent_ = nullptr;
+    HANDLE syncWakeEvent_ = nullptr;
+    HANDLE pollThread_ = nullptr;
+    HANDLE syncThread_ = nullptr;
+
+    volatile LONG syncRequested_ = 0;
+    volatile LONG manualRequested_ = 0;
+    volatile LONG syncRunning_ = 0;
+    volatile LONG manualSyncRunning_ = 0;
+    volatile LONG paused_ = 0;
+    volatile LONG forceCheckSync_ = 0;
+    volatile LONG comItemsCompleted_ = 0;
+    volatile LONG comItemsTotal_ = 0;
+    ULONGLONG syncStartTick_ = 0;
+    ULONGLONG lastProgressWakeTick_ = 0;
+
+    std::wstring activeSyncFile_;
+    bool awaitingInitialCatchUp_ = true;
+    bool prevReachable_ = false;
+    bool hasPrevReachable_ = false;
+    ULONGLONG lastAutoSyncTick_ = 0;
+};
+
+bool QueryOneShotStatusJson(const AppSettings &settings, std::string &outJson);
+
+}  // namespace synccrest

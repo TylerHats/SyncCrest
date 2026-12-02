@@ -1,0 +1,355 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <commctrl.h>
+#include <knownfolders.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <wchar.h>
+
+#include <string>
+
+#include "../common/app_info.h"
+#include "../common/csc_helper.h"
+
+namespace synccrest {
+
+namespace {
+
+enum CtrlIds : int {
+    IDC_CHK_PURGE = 3001,
+    IDC_BTN_UNINSTALL = 3002,
+    IDC_BTN_CANCEL = 3003,
+    IDC_LBL_STATUS = 3004
+};
+
+struct UninstState {
+    bool silent = false;
+    bool purgeSettings = false;
+    bool finished = false;
+    UINT dpi = 96;
+    HFONT titleFont = nullptr;
+    HFONT uiFont = nullptr;
+};
+
+UninstState g_u;
+
+int S(int px, UINT dpi) {
+    return MulDiv(px, static_cast<int>(dpi), 96);
+}
+
+UINT GetWindowDpiSafe(HWND hwnd) {
+    return GetDpiForWindowCompat(hwnd);
+}
+
+std::wstring GetExePath() {
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD len = GetModuleFileNameW(nullptr, buf, ARRAYSIZE(buf));
+    return std::wstring(buf, len);
+}
+
+std::wstring GetDirName(const std::wstring &path) {
+    size_t pos = path.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) return L"";
+    return path.substr(0, pos);
+}
+
+void DeleteRegistryValue(HKEY root, LPCWSTR subkey, LPCWSTR valueName, REGSAM wow64 = 0) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_SET_VALUE | wow64, &hKey) == ERROR_SUCCESS) {
+        RegDeleteValueW(hKey, valueName);
+        RegCloseKey(hKey);
+    }
+}
+
+void DeleteRegistryTreeSafe(HKEY root, LPCWSTR subkey, REGSAM wow64 = 0) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, DELETE | KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | wow64,
+                      &hKey) == ERROR_SUCCESS) {
+        RegDeleteTreeW(hKey, nullptr);
+        RegCloseKey(hKey);
+    }
+    RegDeleteKeyExW(root, subkey, wow64, 0);
+}
+
+void RemoveStartMenuShortcuts() {
+    PWSTR commonPrograms = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_CommonPrograms, 0, nullptr, &commonPrograms)) &&
+        commonPrograms) {
+        std::wstring menuDir = std::wstring(commonPrograms) + L"\\" + STARTMENU_SUBDIR;
+        std::wstring lnk = menuDir + L"\\" + SHORTCUT_NAME;
+        std::wstring uninstLnk = menuDir + L"\\" + UNINSTALL_SHORTCUT_NAME;
+        DeleteFileW(lnk.c_str());
+        DeleteFileW(uninstLnk.c_str());
+        RemoveDirectoryW(menuDir.c_str());
+        CoTaskMemFree(commonPrograms);
+    }
+}
+
+void ScheduleSelfDelete(const std::wstring &selfExe, const std::wstring &installDir) {
+    if (selfExe.empty() || installDir.empty()) {
+        return;
+    }
+
+    MoveFileExW(selfExe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    MoveFileExW(installDir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+
+    std::wstring rmBlock =
+        L"del /f /q \"" + selfExe + L"\" 2>nul & rmdir \"" + installDir + L"\" 2>nul";
+    std::wstring cmdArgs = L"/c ping -n 2 127.0.0.1 >nul & " + rmBlock +
+                           L" & ping -n 3 127.0.0.1 >nul & " + rmBlock;
+
+    wchar_t cmdExe[MAX_PATH]{};
+    GetEnvironmentVariableW(L"ComSpec", cmdExe, ARRAYSIZE(cmdExe));
+    if (cmdExe[0] == L'\0') {
+        wcscpy_s(cmdExe, L"cmd.exe");
+    }
+
+    wchar_t safeCwd[MAX_PATH]{};
+    UINT winDirLen = GetWindowsDirectoryW(safeCwd, ARRAYSIZE(safeCwd));
+    if (winDirLen == 0 || winDirLen >= ARRAYSIZE(safeCwd)) {
+        wcscpy_s(safeCwd, L"C:\\");
+    }
+
+    std::wstring fullCmd = L"\"" + std::wstring(cmdExe) + L"\" " + cmdArgs;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(cmdExe, &fullCmd[0], nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW, nullptr, safeCwd, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+void ScheduleSelfDeleteNow() {
+    std::wstring selfExe = GetExePath();
+    std::wstring installDir = GetDirName(selfExe);
+    ScheduleSelfDelete(selfExe, installDir);
+}
+
+bool PerformUninstall(bool purgeSettings) {
+    StopRunningWidgetInstances(3500);
+
+    DeleteRegistryValue(HKEY_LOCAL_MACHINE, REG_RUN_KEY, REG_RUN_VALUE, KEY_WOW64_64KEY);
+    DeleteRegistryValue(HKEY_CURRENT_USER, REG_RUN_KEY, REG_RUN_VALUE, 0);
+
+    RemoveStartMenuShortcuts();
+
+    DeleteRegistryTreeSafe(HKEY_LOCAL_MACHINE, REG_UNINSTALL_KEY, KEY_WOW64_64KEY);
+
+    if (purgeSettings) {
+        DeleteRegistryTreeSafe(HKEY_CURRENT_USER, REG_SETTINGS_KEY, 0);
+        DeleteRegistryTreeSafe(HKEY_LOCAL_MACHINE, REG_SETTINGS_KEY, KEY_WOW64_64KEY);
+    }
+
+    std::wstring selfExe = GetExePath();
+    std::wstring installDir = GetDirName(selfExe);
+    if (!installDir.empty()) {
+        std::wstring appExe = installDir + L"\\" + APP_EXE_NAME;
+        if (!DeleteFileW(appExe.c_str()) && GetFileAttributesW(appExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            MoveFileExW(appExe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+
+    return true;
+}
+
+LRESULT CALLBACK UninstWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            HINSTANCE inst = GetModuleHandleW(nullptr);
+            g_u.dpi = GetWindowDpiSafe(hwnd);
+            UINT d = g_u.dpi;
+
+            g_u.titleFont = CreateFontW(-MulDiv(12, static_cast<int>(d), 72), 0, 0, 0, FW_SEMIBOLD,
+                                        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+            g_u.uiFont = CreateFontW(-MulDiv(9, static_cast<int>(d), 72), 0, 0, 0, FW_NORMAL,
+                                     FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                     CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                     DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+
+            HWND iconCtl = CreateWindowExW(0, L"STATIC", nullptr,
+                                           WS_CHILD | WS_VISIBLE | SS_ICON,
+                                           S(18, d), S(18, d), S(32, d), S(32, d), hwnd, nullptr,
+                                           inst, nullptr);
+            HICON ico = static_cast<HICON>(LoadImageW(
+                inst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, S(32, d), S(32, d), LR_DEFAULTCOLOR));
+            SendMessageW(iconCtl, STM_SETICON, reinterpret_cast<WPARAM>(ico), 0);
+
+            HWND title = CreateWindowExW(0, L"STATIC",
+                                         L"Uninstall SyncCrest",
+                                         WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                         S(62, d), S(18, d), S(404, d), S(24, d), hwnd, nullptr,
+                                         inst, nullptr);
+            SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(g_u.titleFont), TRUE);
+
+            HWND sub = CreateWindowExW(
+                0, L"STATIC",
+                L"This will stop SyncCrest, remove the all-users startup entry, "
+                L"delete Start Menu shortcuts, and uninstall all program files.\n\n"
+                L"Windows Offline Files (CSC) settings and your synced files will NOT be modified.",
+                WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                S(62, d), S(48, d), S(404, d), S(72, d), hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LBL_STATUS)), inst, nullptr);
+            SendMessageW(sub, WM_SETFONT, reinterpret_cast<WPARAM>(g_u.uiFont), TRUE);
+
+            HWND chk = CreateWindowExW(
+                0, L"BUTTON",
+                L"Also delete saved widget preferences (position and visual settings)",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
+                S(62, d), S(126, d), S(404, d), S(28, d), hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_PURGE)), inst, nullptr);
+            SendMessageW(chk, WM_SETFONT, reinterpret_cast<WPARAM>(g_u.uiFont), TRUE);
+            if (g_u.purgeSettings) {
+                SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
+            }
+
+            HWND btnUninst = CreateWindowExW(
+                0, L"BUTTON", L"Uninstall",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                S(280, d), S(172, d), S(90, d), S(28, d), hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_UNINSTALL)), inst, nullptr);
+            SendMessageW(btnUninst, WM_SETFONT, reinterpret_cast<WPARAM>(g_u.uiFont), TRUE);
+
+            HWND btnCancel = CreateWindowExW(
+                0, L"BUTTON", L"Cancel",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                S(378, d), S(172, d), S(90, d), S(28, d), hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CANCEL)), inst, nullptr);
+            SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(g_u.uiFont), TRUE);
+            SetFocus(btnUninst);
+            return 0;
+        }
+
+        case DM_GETDEFID:
+            return MAKELRESULT(IDC_BTN_UNINSTALL, DC_HASDEFID);
+
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            if (id == IDC_BTN_CANCEL || id == IDCANCEL) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (id == IDC_BTN_UNINSTALL) {
+                bool purge = (IsDlgButtonChecked(hwnd, IDC_CHK_PURGE) == BST_CHECKED);
+                EnableWindow(GetDlgItem(hwnd, IDC_BTN_UNINSTALL), FALSE);
+                EnableWindow(GetDlgItem(hwnd, IDC_BTN_CANCEL), FALSE);
+                SetDlgItemTextW(hwnd, IDC_LBL_STATUS,
+                                L"Stopping running SyncCrest instances and removing program files...");
+                UpdateWindow(hwnd);
+
+                PerformUninstall(purge);
+                g_u.finished = true;
+
+                MessageBoxW(hwnd,
+                            L"SyncCrest has been successfully uninstalled.",
+                            L"Uninstall Complete", MB_OK | MB_ICONINFORMATION);
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_DESTROY:
+            if (g_u.titleFont) DeleteObject(g_u.titleFont);
+            if (g_u.uiFont) DeleteObject(g_u.uiFont);
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void ParseArgs(bool &silent, bool &purge) {
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return;
+    for (int i = 1; i < argc; ++i) {
+        if (_wcsicmp(argv[i], L"/S") == 0 || _wcsicmp(argv[i], L"/SILENT") == 0 ||
+            _wcsicmp(argv[i], L"/VERYSILENT") == 0) {
+            silent = true;
+        } else if (_wcsicmp(argv[i], L"/PURGESETTINGS") == 0) {
+            purge = true;
+        }
+    }
+    LocalFree(argv);
+}
+
+}  // namespace
+
+}  // namespace synccrest
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
+    using namespace synccrest;
+
+    ParseArgs(g_u.silent, g_u.purgeSettings);
+
+    if (g_u.silent) {
+        PerformUninstall(g_u.purgeSettings);
+        ScheduleSelfDeleteNow();
+        return 0;
+    }
+
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_WIN95_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = UninstWndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    wc.lpszClassName = UNINSTALLER_WND_CLASS;
+    wc.hIcon = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    if (!RegisterClassExW(&wc)) {
+        return 1;
+    }
+
+    UINT dpi = GetWindowDpiSafe(nullptr);
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    int cw = S(484, dpi);
+    int ch = S(218, dpi);
+    RECT rc{0, 0, cw, ch};
+    AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, 0);
+    int ww = rc.right - rc.left;
+    int wh = rc.bottom - rc.top;
+    int x = work.left + ((work.right - work.left) - ww) / 2;
+    int y = work.top + ((work.bottom - work.top) - wh) / 2;
+
+    HWND hwnd = CreateWindowExW(0, UNINSTALLER_WND_CLASS,
+                                L"SyncCrest Uninstall",
+                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                                x, y, ww, wh, nullptr, nullptr, hInstance, nullptr);
+    if (!hwnd) {
+        return 1;
+    }
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (IsDialogMessageW(hwnd, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (g_u.finished) {
+        ScheduleSelfDeleteNow();
+    }
+
+    return 0;
+}

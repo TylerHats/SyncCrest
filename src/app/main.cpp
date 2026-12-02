@@ -1,0 +1,1452 @@
+#include <winsock2.h>
+#include <windows.h>
+
+#include <commctrl.h>
+#include <gdiplus.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <wchar.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <string>
+
+#include "../common/app_info.h"
+#include "../common/csc_helper.h"
+#include "details_dialog.h"
+#include "renderer.h"
+#include "settings.h"
+#include "settings_dialog.h"
+#include "sync_monitor.h"
+
+namespace synccrest {
+
+namespace {
+
+constexpr UINT IDT_ANIM = 1;
+constexpr UINT IDT_ZORDER_GUARD = 2;
+constexpr UINT IDT_ZORDER_SETTLE = 3;
+constexpr UINT IDT_DEMO_STEP = 4;
+
+constexpr UINT WM_APP_TRAY_ICON = WM_APP + 105;
+constexpr UINT WM_APP_NET_CHANGE = WM_APP + 106;
+constexpr UINT TRAY_ICON_ID = 1;
+
+enum MenuCmds : UINT {
+    IDM_STATUS_HEADER = 2001,
+    IDM_SYNC_NOW = 2002,
+    IDM_PAUSE_RESUME = 2003,
+    IDM_DETAILS = 2004,
+    IDM_OPEN_SYNC_CENTER = 2005,
+    IDM_LOCK_POS = 2006,
+    IDM_SETTINGS = 2007,
+    IDM_ABOUT = 2008,
+    IDM_EXIT = 2009
+};
+
+struct TrayRenderKey {
+    bool valid = false;
+    uint32_t color = 0;
+    int leftBucket = -1;
+    int rightBucket = -1;
+    bool paused = false;
+    bool conflicts = false;
+    bool lightTaskbar = false;
+    UINT dpi = 96;
+
+    bool operator==(const TrayRenderKey &o) const {
+        return valid == o.valid && color == o.color && leftBucket == o.leftBucket &&
+               rightBucket == o.rightBucket && paused == o.paused && conflicts == o.conflicts &&
+               lightTaskbar == o.lightTaskbar && dpi == o.dpi;
+    }
+};
+
+struct AppState {
+    HWND hwnd = nullptr;
+    HWND tooltipHwnd = nullptr;
+    HWND settingsHwnd = nullptr;
+    HWND detailsHwnd = nullptr;
+    HWINEVENTHOOK fgHook = nullptr;
+
+    // Optional IP Helper interface-change registration handle
+    HMODULE iphlpMod = nullptr;
+    HANDLE netNotifyHandle = nullptr;
+
+    UINT msgShutdown = 0;
+    UINT msgOpenSettings = 0;
+    UINT msgTaskbarCreated = 0;
+
+    AppSettings settings;
+    SyncMonitor monitor;
+    SyncSnapshot latestSnap;
+
+    // Animated render state
+    RenderFrameState curFrame;
+    float targetLeftFill = 0.15f;
+    float targetRightFill = 1.0f;
+    uint32_t targetColor = 0xFFF1C40Fu;
+    bool animTimerActive = false;
+
+    // Window position & dragging / click tracking
+    int winX = 40;
+    int winY = 40;
+    UINT dpi = 96;
+    bool trackingClick = false;
+    bool dragMoved = false;
+    POINT dragStartCursor{};
+    POINT dragStartWin{};
+
+    // Z-order guard for Show Desktop (Win+D)
+    bool allowZOrderOverride = false;
+    std::wstring lastTooltipText;
+
+    // System tray icon & notification tracking
+    bool trayAdded = false;
+    HICON trayIcon = nullptr;
+    TrayRenderKey lastTrayKey;
+    std::wstring lastTrayTip;
+    bool prevNotifySnapValid = false;
+    bool prevSyncRunning = false;
+    int prevDirtyCount = 0;
+    int prevConflictCount = 0;
+
+    // Shutdown Upload Guard
+    bool shutdownBlocked = false;
+
+    // Demo showcase mode (--demo / --demo-state)
+    bool demoMode = false;
+    bool demoCycle = false;
+    int demoPhase = 0;
+    std::wstring demoFixedState;
+};
+
+AppState g_app;
+
+typedef BOOL(WINAPI *PFN_ShutdownBlockReasonCreate)(HWND, LPCWSTR);
+typedef BOOL(WINAPI *PFN_ShutdownBlockReasonDestroy)(HWND);
+
+void SetShutdownGuardState(bool block, const std::wstring &reason) {
+    static PFN_ShutdownBlockReasonCreate pCreate = []() -> PFN_ShutdownBlockReasonCreate {
+        PFN_ShutdownBlockReasonCreate fn = nullptr;
+        ResolveProc(GetModuleHandleW(L"user32.dll"), "ShutdownBlockReasonCreate", fn);
+        return fn;
+    }();
+    static PFN_ShutdownBlockReasonDestroy pDestroy = []() -> PFN_ShutdownBlockReasonDestroy {
+        PFN_ShutdownBlockReasonDestroy fn = nullptr;
+        ResolveProc(GetModuleHandleW(L"user32.dll"), "ShutdownBlockReasonDestroy", fn);
+        return fn;
+    }();
+
+    if (!g_app.hwnd || !IsWindow(g_app.hwnd)) {
+        return;
+    }
+    if (block) {
+        if (pCreate) {
+            pCreate(g_app.hwnd, reason.c_str());
+            g_app.shutdownBlocked = true;
+        }
+    } else if (g_app.shutdownBlocked) {
+        if (pDestroy) {
+            pDestroy(g_app.hwnd);
+        }
+        g_app.shutdownBlocked = false;
+    }
+}
+
+void UpdateShutdownBlockReasonFromSnapshot(const SyncSnapshot &snap) {
+    if (g_app.settings.shutdownGuard && snap.cscEnabled && snap.cscActive && snap.dirtyCount > 0) {
+        wchar_t msg[256]{};
+        _snwprintf_s(
+            msg, ARRAYSIZE(msg), _TRUNCATE,
+            L"%d modified offline file%s not finished uploading to the server.",
+            snap.dirtyCount, snap.dirtyCount == 1 ? L" has" : L"s have");
+        SetShutdownGuardState(true, msg);
+    } else {
+        SetShutdownGuardState(false, L"");
+    }
+}
+
+VOID WINAPI IpInterfaceChangeCallback(PVOID callerContext, PVOID, DWORD) {
+    HWND target = reinterpret_cast<HWND>(callerContext);
+    if (target && IsWindow(target)) {
+        PostMessageW(target, WM_APP_NET_CHANGE, 0, 0);
+    }
+}
+
+void RegisterNetworkChangeListener(HWND hwnd) {
+    typedef DWORD(WINAPI *PFN_NotifyIpInterfaceChange)(
+        ADDRESS_FAMILY, PVOID, PVOID, BOOLEAN, PHANDLE);
+    HMODULE mod = LoadLibraryW(L"iphlpapi.dll");
+    if (!mod) return;
+
+    PFN_NotifyIpInterfaceChange pNotify = nullptr;
+    if (ResolveProc(mod, "NotifyIpInterfaceChange", pNotify) && pNotify) {
+        HANDLE hNotif = nullptr;
+        if (pNotify(AF_UNSPEC, reinterpret_cast<PVOID>(IpInterfaceChangeCallback), hwnd, FALSE,
+                    &hNotif) == NO_ERROR &&
+            hNotif) {
+            g_app.iphlpMod = mod;
+            g_app.netNotifyHandle = hNotif;
+            return;
+        }
+    }
+    FreeLibrary(mod);
+}
+
+void UnregisterNetworkChangeListener() {
+    if (g_app.netNotifyHandle && g_app.iphlpMod) {
+        typedef DWORD(WINAPI *PFN_CancelMibChangeNotify2)(HANDLE);
+        PFN_CancelMibChangeNotify2 pCancel = nullptr;
+        if (ResolveProc(g_app.iphlpMod, "CancelMibChangeNotify2", pCancel) && pCancel) {
+            pCancel(g_app.netNotifyHandle);
+        }
+        g_app.netNotifyHandle = nullptr;
+    }
+    if (g_app.iphlpMod) {
+        FreeLibrary(g_app.iphlpMod);
+        g_app.iphlpMod = nullptr;
+    }
+}
+
+void UpdateWindowPosZOrder(HWND targetInsertAfter) {
+    if (!g_app.hwnd || !IsWindow(g_app.hwnd)) {
+        return;
+    }
+    g_app.allowZOrderOverride = true;
+    SetWindowPos(g_app.hwnd, targetInsertAfter, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    g_app.allowZOrderOverride = false;
+}
+
+HWND FindDesktopHostWindow() {
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (progman && FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) {
+        return progman;
+    }
+
+    HWND found = nullptr;
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            wchar_t cls[64]{};
+            if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0 && _wcsicmp(cls, L"WorkerW") == 0) {
+                if (FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr)) {
+                    *reinterpret_cast<HWND *>(lp) = hwnd;
+                    return FALSE;
+                }
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&found));
+
+    if (found) {
+        return found;
+    }
+    return progman;
+}
+
+bool IsWindowBeforeInZOrder(HWND first, HWND second) {
+    if (!first || !second || first == second) {
+        return false;
+    }
+    HWND cur = GetWindow(first, GW_HWNDNEXT);
+    while (cur) {
+        if (cur == second) {
+            return true;
+        }
+        cur = GetWindow(cur, GW_HWNDNEXT);
+    }
+    return false;
+}
+
+bool IsDesktopForegroundWindow(HWND fg, HWND desktopHost) {
+    if (!fg) {
+        return false;
+    }
+    if (desktopHost && (fg == desktopHost || IsChild(desktopHost, fg))) {
+        return true;
+    }
+    wchar_t cls[64]{};
+    if (GetClassNameW(fg, cls, ARRAYSIZE(cls)) > 0) {
+        if (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0 ||
+            _wcsicmp(cls, L"SHELLDLL_DefView") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void EnforceDesktopZOrder() {
+    if (!g_app.hwnd || !IsWindow(g_app.hwnd) || g_app.settings.displayMode == DISPLAY_TRAY) {
+        return;
+    }
+    HWND fg = GetForegroundWindow();
+    HWND desktopHost = FindDesktopHostWindow();
+
+    if (desktopHost && IsDesktopForegroundWindow(fg, desktopHost)) {
+        if (IsWindowBeforeInZOrder(desktopHost, g_app.hwnd)) {
+            g_app.allowZOrderOverride = true;
+            SetWindowPos(g_app.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(g_app.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            g_app.allowZOrderOverride = false;
+        }
+        return;
+    }
+
+    UpdateWindowPosZOrder(HWND_BOTTOM);
+}
+
+void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, DWORD) {
+    if (event == EVENT_SYSTEM_FOREGROUND && g_app.hwnd && IsWindow(g_app.hwnd)) {
+        EnforceDesktopZOrder();
+        SetTimer(g_app.hwnd, IDT_ZORDER_SETTLE, 150, nullptr);
+    }
+}
+
+void ClampCoordinatesToVirtualScreen(int &x, int &y, int w, int h) {
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) {
+        return;
+    }
+
+    const int visibleMin = 32;
+    int minX = vx - (std::max)(0, w - visibleMin);
+    int maxX = vx + vw - visibleMin;
+    int minY = vy - (std::max)(0, h - visibleMin);
+    int maxY = vy + vh - visibleMin;
+
+    x = (std::max)(minX, (std::min)(maxX, x));
+    y = (std::max)(minY, (std::min)(maxY, y));
+}
+
+void DetermineInitialPosition() {
+    WidgetPixelSize sz = ComputeWidgetPixelSize(g_app.settings, g_app.dpi);
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+
+    if (g_app.settings.hasSavedPos) {
+        int x = g_app.settings.posX;
+        int y = g_app.settings.posY;
+        RECT rc{x, y, x + sz.width, y + sz.height};
+        if (MonitorFromRect(&rc, MONITOR_DEFAULTTONULL) != nullptr) {
+            g_app.winX = x;
+            g_app.winY = y;
+            return;
+        }
+        ClampCoordinatesToVirtualScreen(x, y, sz.width, sz.height);
+        g_app.winX = x;
+        g_app.winY = y;
+        return;
+    }
+
+    g_app.winX = work.right - sz.width - MulDiv(36, static_cast<int>(g_app.dpi), 96);
+    g_app.winY = work.top + MulDiv(28, static_cast<int>(g_app.dpi), 96);
+}
+
+void RefreshTooltip() {
+    if (!g_app.tooltipHwnd || !IsWindow(g_app.tooltipHwnd)) {
+        return;
+    }
+    if (g_app.lastTooltipText == g_app.latestSnap.tooltipText) {
+        return;
+    }
+    g_app.lastTooltipText = g_app.latestSnap.tooltipText;
+
+    TOOLINFOW ti{};
+    ti.cbSize = sizeof(ti);
+    ti.hwnd = g_app.hwnd;
+    ti.uId = reinterpret_cast<UINT_PTR>(g_app.hwnd);
+    ti.lpszText = const_cast<LPWSTR>(g_app.lastTooltipText.c_str());
+    SendMessageW(g_app.tooltipHwnd, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
+}
+
+std::wstring BuildCompactTrayTooltip(const SyncSnapshot &snap) {
+    wchar_t buf[128]{};
+    _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
+                 L"%s - %s | Pending: %d | Conflicts: %d",
+                 APP_NAME, snap.statusText.c_str(), snap.dirtyCount, snap.conflictCount);
+    return buf;
+}
+
+void RemoveTrayIcon() {
+    if (g_app.trayAdded && g_app.hwnd) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = g_app.hwnd;
+        nid.uID = TRAY_ICON_ID;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        g_app.trayAdded = false;
+    }
+    if (g_app.trayIcon) {
+        DestroyIcon(g_app.trayIcon);
+        g_app.trayIcon = nullptr;
+    }
+    g_app.lastTrayKey = TrayRenderKey{};
+    g_app.lastTrayTip.clear();
+}
+
+void UpdateTrayIcon(bool forceRecreate = false) {
+    if (!g_app.hwnd || !IsWindow(g_app.hwnd)) {
+        return;
+    }
+    bool wantTray = (g_app.settings.displayMode != DISPLAY_DESKTOP);
+    if (!wantTray) {
+        RemoveTrayIcon();
+        return;
+    }
+
+    TrayRenderKey key;
+    key.valid = true;
+    key.color = g_app.curFrame.arcColorArgb;
+    key.leftBucket = static_cast<int>(std::lround(g_app.curFrame.leftFill * 20.0f));
+    key.rightBucket = static_cast<int>(std::lround(g_app.curFrame.rightFill * 20.0f));
+    key.paused = g_app.curFrame.isPaused;
+    key.conflicts = g_app.curFrame.hasConflicts;
+    key.lightTaskbar = IsTaskbarLightTheme();
+    key.dpi = g_app.dpi;
+
+    std::wstring tip = BuildCompactTrayTooltip(g_app.latestSnap);
+    bool iconChanged = forceRecreate || !g_app.trayAdded || !(key == g_app.lastTrayKey);
+    bool tipChanged = (tip != g_app.lastTrayTip);
+
+    if (!iconChanged && !tipChanged) {
+        return;
+    }
+
+    HICON newIcon = nullptr;
+    HICON oldIcon = g_app.trayIcon;
+    if (iconChanged || !g_app.trayIcon) {
+        newIcon = RenderTrayIcon(g_app.curFrame, g_app.dpi, key.lightTaskbar);
+    }
+
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_app.hwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY_ICON;
+    wcsncpy_s(nid.szTip, ARRAYSIZE(nid.szTip), tip.c_str(), _TRUNCATE);
+
+    if (newIcon) {
+        nid.uFlags |= NIF_ICON;
+        nid.hIcon = newIcon;
+    } else if (g_app.trayIcon) {
+        nid.uFlags |= NIF_ICON;
+        nid.hIcon = g_app.trayIcon;
+    }
+
+    BOOL ok = FALSE;
+    if (!g_app.trayAdded || forceRecreate) {
+        nid.uVersion = NOTIFYICON_VERSION_4;
+        ok = Shell_NotifyIconW(NIM_ADD, &nid);
+        if (ok) {
+            Shell_NotifyIconW(NIM_SETVERSION, &nid);
+            g_app.trayAdded = true;
+        }
+    } else {
+        ok = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if (!ok) {
+            ok = Shell_NotifyIconW(NIM_ADD, &nid);
+            if (ok) {
+                Shell_NotifyIconW(NIM_SETVERSION, &nid);
+            }
+        }
+    }
+
+    if (newIcon) {
+        if (ok) {
+            g_app.trayIcon = newIcon;
+            if (oldIcon) {
+                DestroyIcon(oldIcon);
+            }
+            g_app.lastTrayKey = key;
+        } else {
+            DestroyIcon(newIcon);
+        }
+    }
+    if (ok) {
+        g_app.lastTrayTip = tip;
+    }
+}
+
+void ShowTrayBalloon(LPCWSTR title, LPCWSTR body, DWORD infoFlags) {
+    if (!g_app.settings.showNotifications || !g_app.trayAdded || !g_app.hwnd) {
+        return;
+    }
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_app.hwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_INFO;
+    wcsncpy_s(nid.szInfoTitle, ARRAYSIZE(nid.szInfoTitle), title, _TRUNCATE);
+    wcsncpy_s(nid.szInfo, ARRAYSIZE(nid.szInfo), body, _TRUNCATE);
+    nid.dwInfoFlags = infoFlags | NIIF_NOSOUND;
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void MaybeSendTransitionNotifications(const SyncSnapshot &snap) {
+    if (!g_app.prevNotifySnapValid) {
+        g_app.prevNotifySnapValid = true;
+        g_app.prevSyncRunning = snap.syncRunning;
+        g_app.prevDirtyCount = snap.dirtyCount;
+        g_app.prevConflictCount = snap.conflictCount;
+        return;
+    }
+
+    if (g_app.settings.showNotifications && g_app.trayAdded && !g_app.demoMode) {
+        if (snap.conflictCount > g_app.prevConflictCount && snap.conflictCount > 0) {
+            wchar_t msg[256]{};
+            _snwprintf_s(msg, ARRAYSIZE(msg), _TRUNCATE,
+                         L"%d file conflict%s detected in Offline Files. Click to review.",
+                         snap.conflictCount, snap.conflictCount == 1 ? L"" : L"s");
+            ShowTrayBalloon(L"SyncCrest - Sync Conflict", msg, NIIF_WARNING);
+        } else if (g_app.prevDirtyCount > 0 && snap.dirtyCount == 0 && !snap.paused &&
+                   snap.cscActive) {
+            ShowTrayBalloon(L"SyncCrest - Uploads Complete",
+                            L"All local offline edits have finished uploading.", NIIF_INFO);
+        } else if (g_app.prevSyncRunning && !snap.syncRunning && snap.dirtyCount == 0 &&
+                   snap.conflictCount == 0 && !snap.paused && snap.cscActive) {
+            ShowTrayBalloon(L"SyncCrest - In Sync",
+                            L"Offline files are caught up and up to date.", NIIF_INFO);
+        }
+    }
+
+    g_app.prevSyncRunning = snap.syncRunning;
+    g_app.prevDirtyCount = snap.dirtyCount;
+    g_app.prevConflictCount = snap.conflictCount;
+}
+
+void RenderNow(bool includePos) {
+    if (g_app.settings.displayMode != DISPLAY_TRAY) {
+        POINT pt{g_app.winX, g_app.winY};
+        RenderWidgetToLayeredWindow(g_app.hwnd, g_app.settings, g_app.curFrame, g_app.dpi,
+                                    includePos ? &pt : nullptr);
+    }
+    UpdateTrayIcon(false);
+}
+
+void ApplyDisplayModeVisibility() {
+    if (!g_app.hwnd || !IsWindow(g_app.hwnd)) {
+        return;
+    }
+    bool showDesktop = (g_app.settings.displayMode != DISPLAY_TRAY);
+    if (showDesktop) {
+        if (!IsWindowVisible(g_app.hwnd)) {
+            ShowWindow(g_app.hwnd, SW_SHOWNOACTIVATE);
+        }
+        RenderNow(true);
+        EnforceDesktopZOrder();
+    } else {
+        if (IsWindowVisible(g_app.hwnd)) {
+            ShowWindow(g_app.hwnd, SW_HIDE);
+        }
+    }
+    UpdateTrayIcon(false);
+}
+
+void EnsureAnimTimer() {
+    if (!g_app.animTimerActive && g_app.hwnd && IsWindow(g_app.hwnd)) {
+        SetTimer(g_app.hwnd, IDT_ANIM, 30, nullptr);
+        g_app.animTimerActive = true;
+    }
+}
+
+void StopAnimTimer() {
+    if (g_app.animTimerActive && g_app.hwnd && IsWindow(g_app.hwnd)) {
+        KillTimer(g_app.hwnd, IDT_ANIM);
+    }
+    g_app.animTimerActive = false;
+}
+
+void ApplySnapshotToAnimationTargets(const SyncSnapshot &snap) {
+    g_app.latestSnap = snap;
+    g_app.targetLeftFill = snap.leftFill;
+    g_app.targetRightFill = snap.rightFill;
+    g_app.targetColor = GetTargetColorForState(snap.state);
+    g_app.curFrame.isPaused = snap.paused;
+    g_app.curFrame.hasConflicts = snap.hasConflicts;
+    g_app.curFrame.conflictCount = snap.conflictCount;
+    g_app.curFrame.statusText = snap.statusText;
+
+    RefreshTooltip();
+    UpdateShutdownBlockReasonFromSnapshot(snap);
+    MaybeSendTransitionNotifications(snap);
+
+    if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
+        UpdateSettingsDialogSharesInfo(g_app.settingsHwnd, snap.detectedSharesText);
+    }
+    if (g_app.detailsHwnd && IsWindow(g_app.detailsHwnd)) {
+        UpdateDetailsDialogSnapshot(g_app.detailsHwnd, snap);
+    }
+
+    EnsureAnimTimer();
+    RenderNow(false);
+}
+
+void StepAnimation() {
+    const float kRate = 0.24f;
+    g_app.curFrame.leftFill += (g_app.targetLeftFill - g_app.curFrame.leftFill) * kRate;
+    g_app.curFrame.rightFill += (g_app.targetRightFill - g_app.curFrame.rightFill) * kRate;
+    g_app.curFrame.arcColorArgb =
+        LerpArgb(g_app.curFrame.arcColorArgb, g_app.targetColor, 0.28f);
+
+    bool leftDone = std::fabs(g_app.targetLeftFill - g_app.curFrame.leftFill) < 0.004f;
+    bool rightDone = std::fabs(g_app.targetRightFill - g_app.curFrame.rightFill) < 0.004f;
+    bool colorDone = (g_app.curFrame.arcColorArgb == g_app.targetColor);
+
+    if (leftDone) g_app.curFrame.leftFill = g_app.targetLeftFill;
+    if (rightDone) g_app.curFrame.rightFill = g_app.targetRightFill;
+
+    RenderNow(false);
+
+    if (leftDone && rightDone && colorDone) {
+        StopAnimTimer();
+    }
+}
+
+void OpenSyncCenter() {
+    ShellExecuteW(nullptr, L"open", L"mobsync.exe", nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void OpenOrFocusSettings() {
+    if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
+        if (IsIconic(g_app.settingsHwnd)) {
+            ShowWindow(g_app.settingsHwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(g_app.settingsHwnd);
+        return;
+    }
+    g_app.settingsHwnd = OpenSettingsDialog(g_app.hwnd, g_app.settings,
+                                            g_app.latestSnap.detectedSharesText);
+}
+
+void OpenOrFocusDetails() {
+    if (g_app.detailsHwnd && IsWindow(g_app.detailsHwnd)) {
+        if (IsIconic(g_app.detailsHwnd)) {
+            ShowWindow(g_app.detailsHwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(g_app.detailsHwnd);
+        UpdateDetailsDialogSnapshot(g_app.detailsHwnd, g_app.latestSnap);
+        return;
+    }
+    g_app.detailsHwnd = OpenDetailsDialog(g_app.hwnd, g_app.latestSnap);
+}
+
+void TogglePauseSync() {
+    if (g_app.demoMode) {
+        bool nextPaused = !g_app.latestSnap.paused;
+        g_app.latestSnap.paused = nextPaused;
+        g_app.latestSnap.state = nextPaused ? SyncVisualState::Paused : SyncVisualState::Synced;
+        g_app.latestSnap.statusText = nextPaused ? L"Paused" : L"Synced";
+        ApplySnapshotToAnimationTargets(g_app.latestSnap);
+        return;
+    }
+    bool nextPaused = !g_app.monitor.IsPaused();
+    g_app.monitor.SetPaused(nextPaused);
+}
+
+void TriggerSyncNow() {
+    if (g_app.demoMode) {
+        g_app.demoFixedState.clear();
+        g_app.demoCycle = true;
+        g_app.demoPhase = 1;
+        return;
+    }
+    g_app.monitor.TriggerManualSync();
+}
+
+void ShowAboutDialog() {
+    CscStatus csc = QueryOfflineFilesStatus();
+    wchar_t msg[1024]{};
+    _snwprintf_s(
+        msg, ARRAYSIZE(msg), _TRUNCATE,
+        L"%s (%s)\nVersion %s\n\n"
+        L"Published by %s\n"
+        L"License: %s\n"
+        L"Repository: %s\n\n"
+        L"Windows Offline Files (CSC): %s (%s)\n"
+        L"COM Events: %s | Cached items: %d\n"
+        L"Config Key: HKCU\\%s",
+        APP_NAME, APP_TAGLINE, APP_VERSION_STR, APP_PUBLISHER, APP_LICENSE_STR, APP_REPO_URL,
+        csc.enabled ? L"Enabled" : L"Disabled", csc.active ? L"Active" : L"Inactive",
+        g_app.latestSnap.comEventsActive ? L"Subscribed" : L"Polling",
+        g_app.latestSnap.totalItems, REG_SETTINGS_KEY);
+
+    MessageBoxW(nullptr, msg, L"About SyncCrest",
+                MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+}
+
+void ShowContextMenu(POINT screenPt) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+
+    std::wstring header = L"Status: " + g_app.latestSnap.statusText;
+    if (g_app.latestSnap.hasCompletedSync) {
+        wchar_t tbuf[48]{};
+        GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_NOSECONDS, &g_app.latestSnap.lastSyncTime,
+                       nullptr, tbuf, ARRAYSIZE(tbuf));
+        header += L"  (Last: ";
+        header += tbuf;
+        header += L")";
+    }
+
+    AppendMenuW(menu, MF_STRING | MF_DISABLED | MF_GRAYED, IDM_STATUS_HEADER, header.c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    UINT syncFlags = MF_STRING;
+    if (g_app.latestSnap.syncRunning || !g_app.latestSnap.cscEnabled ||
+        !g_app.latestSnap.cscActive) {
+        syncFlags |= MF_DISABLED | MF_GRAYED;
+    }
+    AppendMenuW(menu, syncFlags, IDM_SYNC_NOW,
+                g_app.latestSnap.syncRunning ? L"Syncing..." : L"&Sync Now");
+
+    AppendMenuW(menu, MF_STRING, IDM_PAUSE_RESUME,
+                g_app.latestSnap.paused ? L"&Resume Sync" : L"&Pause Sync");
+
+    AppendMenuW(menu, MF_STRING, IDM_DETAILS, L"Pending && &Conflicts...");
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_SYNC_CENTER, L"Open Sync &Center...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+
+    UINT lockFlags = MF_STRING | (g_app.settings.lockPosition ? MF_CHECKED : MF_UNCHECKED);
+    if (g_app.settings.displayMode == DISPLAY_TRAY) {
+        lockFlags |= MF_DISABLED | MF_GRAYED;
+    }
+    AppendMenuW(menu, lockFlags, IDM_LOCK_POS, L"&Lock Position");
+    AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Se&ttings...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_ABOUT, L"&About...");
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"E&xit");
+
+    SetForegroundWindow(g_app.hwnd);
+    UINT cmd = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                                screenPt.x, screenPt.y, g_app.hwnd, nullptr);
+    PostMessageW(g_app.hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    EnforceDesktopZOrder();
+
+    switch (cmd) {
+        case IDM_SYNC_NOW:
+            TriggerSyncNow();
+            break;
+        case IDM_PAUSE_RESUME:
+            TogglePauseSync();
+            break;
+        case IDM_DETAILS:
+            OpenOrFocusDetails();
+            break;
+        case IDM_OPEN_SYNC_CENTER:
+            OpenSyncCenter();
+            break;
+        case IDM_LOCK_POS:
+            g_app.settings.lockPosition = !g_app.settings.lockPosition;
+            SaveSettings(g_app.settings);
+            break;
+        case IDM_SETTINGS:
+            OpenOrFocusSettings();
+            break;
+        case IDM_ABOUT:
+            ShowAboutDialog();
+            break;
+        case IDM_EXIT:
+            DestroyWindow(g_app.hwnd);
+            break;
+        default:
+            break;
+    }
+}
+
+SyncSnapshot MakeDemoSnapshotForName(const std::wstring &name, bool includeSampleRows) {
+    SyncSnapshot s;
+    s.cscEnabled = true;
+    s.cscActive = true;
+    s.comEventsActive = true;
+    s.totalItems = 42;
+    s.connectMode = ConnectMode::SlowLink;
+    s.serverReachable = true;
+    s.detectedSharesText = L"\\\\fileserver\\RedirectedFolders\\alex";
+    s.targetPaths = {L"\\\\fileserver\\RedirectedFolders\\alex"};
+    GetLocalTime(&s.lastSyncTime);
+    s.hasCompletedSync = true;
+
+    if (_wcsicmp(name.c_str(), L"catching_up_1") == 0) {
+        s.state = SyncVisualState::CatchingUp;
+        s.leftFill = 0.25f;
+        s.rightFill = 1.0f;
+        s.statusText = L"Catching up...";
+    } else if (_wcsicmp(name.c_str(), L"catching_up_2") == 0 ||
+               _wcsicmp(name.c_str(), L"catching_up") == 0) {
+        s.state = SyncVisualState::CatchingUp;
+        s.leftFill = 0.58f;
+        s.rightFill = 1.0f;
+        s.statusText = L"Catching up...";
+    } else if (_wcsicmp(name.c_str(), L"catching_up_3") == 0) {
+        s.state = SyncVisualState::CatchingUp;
+        s.leftFill = 0.86f;
+        s.rightFill = 1.0f;
+        s.statusText = L"Catching up...";
+    } else if (_wcsicmp(name.c_str(), L"uploading_1") == 0 ||
+               _wcsicmp(name.c_str(), L"uploading") == 0) {
+        s.state = SyncVisualState::Uploading;
+        s.leftFill = 1.0f;
+        s.rightFill = 0.24f;
+        s.dirtyCount = 4;
+        s.localDirtyBytes = 12 * 1024 * 1024;
+        s.statusText = L"Uploading (4)";
+    } else if (_wcsicmp(name.c_str(), L"uploading_2") == 0) {
+        s.state = SyncVisualState::Uploading;
+        s.leftFill = 1.0f;
+        s.rightFill = 0.62f;
+        s.dirtyCount = 2;
+        s.localDirtyBytes = 5 * 1024 * 1024;
+        s.statusText = L"Uploading (2)";
+    } else if (_wcsicmp(name.c_str(), L"uploading_3") == 0) {
+        s.state = SyncVisualState::Uploading;
+        s.leftFill = 1.0f;
+        s.rightFill = 0.85f;
+        s.dirtyCount = 1;
+        s.localDirtyBytes = 1536 * 1024;
+        s.statusText = L"Uploading (1)";
+    } else if (_wcsicmp(name.c_str(), L"conflict") == 0) {
+        s.state = SyncVisualState::Conflict;
+        s.leftFill = 1.0f;
+        s.rightFill = 1.0f;
+        s.conflictCount = 2;
+        s.hasConflicts = true;
+        s.statusText = L"Conflict (2)";
+    } else if (_wcsicmp(name.c_str(), L"paused") == 0) {
+        s.state = SyncVisualState::Paused;
+        s.leftFill = 1.0f;
+        s.rightFill = 0.62f;
+        s.dirtyCount = 2;
+        s.paused = true;
+        s.statusText = L"Paused (2)";
+    } else if (_wcsicmp(name.c_str(), L"offline") == 0) {
+        s.state = SyncVisualState::Uploading;
+        s.connectMode = ConnectMode::Offline;
+        s.serverReachable = false;
+        s.leftFill = 1.0f;
+        s.rightFill = 0.20f;
+        s.dirtyCount = 3;
+        s.localDirtyBytes = 6 * 1024 * 1024;
+        s.statusText = L"Offline (3)";
+    } else {
+        s.state = SyncVisualState::Synced;
+        s.leftFill = 1.0f;
+        s.rightFill = 1.0f;
+        s.statusText = L"Synced";
+    }
+
+    if (includeSampleRows || s.dirtyCount > 0 || s.hasConflicts) {
+        if (s.hasConflicts || includeSampleRows) {
+            s.pendingItems.push_back({
+                L"\\\\fileserver\\RedirectedFolders\\alex\\Documents\\Q4-Budget.xlsx",
+                PendingItemKind::Conflict, 2412000});
+        }
+        if (s.dirtyCount > 0 || includeSampleRows) {
+            s.pendingItems.push_back({
+                L"\\\\fileserver\\RedirectedFolders\\alex\\Documents\\Client-Proposal.docx",
+                PendingItemKind::PendingUpload, 4820000});
+            s.pendingItems.push_back({
+                L"\\\\fileserver\\RedirectedFolders\\alex\\Desktop\\Site-Diagram.pdf",
+                PendingItemKind::PendingUpload, 1650000});
+        }
+    }
+    if (includeSampleRows && s.conflictCount == 0) {
+        s.conflictCount = 1;
+        s.dirtyCount = (std::max)(s.dirtyCount, 2);
+    }
+    s.tooltipText = L"SyncCrest Demo Preview";
+    return s;
+}
+
+void AdvanceDemoPhase() {
+    static const wchar_t *kPhases[] = {
+        L"synced",
+        L"catching_up_1",
+        L"catching_up_2",
+        L"catching_up_3",
+        L"synced",
+        L"uploading_1",
+        L"uploading_2",
+        L"uploading_3",
+        L"synced",
+        L"conflict",
+        L"paused",
+        L"synced",
+    };
+    const int n = static_cast<int>(ARRAYSIZE(kPhases));
+    const wchar_t *phaseName = kPhases[g_app.demoPhase % n];
+    g_app.demoPhase = (g_app.demoPhase + 1) % n;
+    SyncSnapshot snap = MakeDemoSnapshotForName(phaseName, false);
+    ApplySnapshotToAnimationTargets(snap);
+}
+
+LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg != 0 && msg == g_app.msgShutdown) {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg != 0 && msg == g_app.msgOpenSettings) {
+        OpenOrFocusSettings();
+        return 0;
+    }
+    if (msg != 0 && msg == g_app.msgTaskbarCreated) {
+        EnforceDesktopZOrder();
+        UpdateTrayIcon(true);
+        RenderNow(true);
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_CREATE: {
+            g_app.hwnd = hwnd;
+            g_app.dpi = GetWindowDpiSafe(hwnd);
+            DetermineInitialPosition();
+
+            g_app.curFrame.leftFill = g_app.targetLeftFill;
+            g_app.curFrame.rightFill = g_app.targetRightFill;
+            g_app.curFrame.arcColorArgb = g_app.targetColor;
+            g_app.curFrame.statusText =
+                g_app.settings.syncOnStartup ? L"Catching up..." : L"Checking...";
+
+            ApplyDisplayModeVisibility();
+
+            // Create hover tooltip window (WS_EX_TRANSPARENT + TTF_TRANSPARENT)
+            g_app.tooltipHwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TRANSPARENT, TOOLTIPS_CLASSW, nullptr,
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+            if (g_app.tooltipHwnd) {
+                SendMessageW(g_app.tooltipHwnd, TTM_SETMAXTIPWIDTH, 0, 380);
+                SendMessageW(g_app.tooltipHwnd, TTM_SETDELAYTIME, TTDT_AUTOPOP, 15000);
+                TOOLINFOW ti{};
+                ti.cbSize = sizeof(ti);
+                ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND | TTF_TRANSPARENT;
+                ti.hwnd = hwnd;
+                ti.uId = reinterpret_cast<UINT_PTR>(hwnd);
+                ti.lpszText = const_cast<LPWSTR>(L"SyncCrest");
+                SendMessageW(g_app.tooltipHwnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+            }
+
+            g_app.fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                                           nullptr, WinEventProc, 0, 0,
+                                           WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+            SetTimer(hwnd, IDT_ZORDER_GUARD, 750, nullptr);
+
+            if (g_app.demoMode) {
+                if (!g_app.demoFixedState.empty()) {
+                    bool sampleRows = (_wcsicmp(g_app.demoFixedState.c_str(), L"conflict") == 0);
+                    SyncSnapshot snap = MakeDemoSnapshotForName(g_app.demoFixedState, sampleRows);
+                    ApplySnapshotToAnimationTargets(snap);
+                    // Snap immediately for fixed frame captures
+                    g_app.curFrame.leftFill = snap.leftFill;
+                    g_app.curFrame.rightFill = snap.rightFill;
+                    g_app.curFrame.arcColorArgb = GetTargetColorForState(snap.state);
+                    RenderNow(true);
+                } else {
+                    AdvanceDemoPhase();
+                    SetTimer(hwnd, IDT_DEMO_STEP, 750, nullptr);
+                }
+            } else {
+                RegisterNetworkChangeListener(hwnd);
+                g_app.monitor.Start(hwnd, g_app.settings);
+            }
+            return 0;
+        }
+
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_WINDOWPOSCHANGING: {
+            if (!g_app.allowZOrderOverride) {
+                auto *wp = reinterpret_cast<WINDOWPOS *>(lParam);
+                wp->hwndInsertAfter = HWND_BOTTOM;
+                wp->flags &= ~SWP_NOZORDER;
+                wp->flags |= SWP_NOACTIVATE;
+            }
+            return 0;
+        }
+
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                SetCursor(LoadCursorW(nullptr, g_app.settings.lockPosition ? IDC_ARROW : IDC_SIZEALL));
+                return TRUE;
+            }
+            break;
+        }
+
+        case WM_LBUTTONDOWN: {
+            GetCursorPos(&g_app.dragStartCursor);
+            g_app.dragStartWin.x = g_app.winX;
+            g_app.dragStartWin.y = g_app.winY;
+            g_app.trackingClick = true;
+            g_app.dragMoved = false;
+            SetCapture(hwnd);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            if (g_app.trackingClick && !g_app.settings.lockPosition) {
+                POINT cur{};
+                GetCursorPos(&cur);
+                int dx = cur.x - g_app.dragStartCursor.x;
+                int dy = cur.y - g_app.dragStartCursor.y;
+                if (std::abs(dx) >= 3 || std::abs(dy) >= 3) {
+                    g_app.dragMoved = true;
+                }
+                if (g_app.dragMoved) {
+                    int nx = g_app.dragStartWin.x + dx;
+                    int ny = g_app.dragStartWin.y + dy;
+                    WidgetPixelSize sz = ComputeWidgetPixelSize(g_app.settings, g_app.dpi);
+                    ClampCoordinatesToVirtualScreen(nx, ny, sz.width, sz.height);
+                    g_app.winX = nx;
+                    g_app.winY = ny;
+
+                    g_app.allowZOrderOverride = true;
+                    SetWindowPos(hwnd, nullptr, nx, ny, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    g_app.allowZOrderOverride = false;
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            if (g_app.trackingClick) {
+                bool wasMoved = g_app.dragMoved;
+                g_app.trackingClick = false;
+                ReleaseCapture();
+                if (wasMoved && !g_app.settings.lockPosition) {
+                    g_app.settings.hasSavedPos = true;
+                    g_app.settings.posX = g_app.winX;
+                    g_app.settings.posY = g_app.winY;
+                    SaveSettings(g_app.settings);
+                } else {
+                    OpenOrFocusDetails();
+                }
+                EnforceDesktopZOrder();
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED: {
+            if (g_app.trackingClick) {
+                g_app.trackingClick = false;
+                if (g_app.dragMoved && !g_app.settings.lockPosition) {
+                    g_app.settings.hasSavedPos = true;
+                    g_app.settings.posX = g_app.winX;
+                    g_app.settings.posY = g_app.winY;
+                    SaveSettings(g_app.settings);
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDBLCLK: {
+            OpenSyncCenter();
+            return 0;
+        }
+
+        case WM_RBUTTONUP: {
+            POINT pt{};
+            GetCursorPos(&pt);
+            ShowContextMenu(pt);
+            return 0;
+        }
+
+        case WM_CONTEXTMENU: {
+            POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+            if (pt.x == -1 && pt.y == -1) {
+                pt.x = g_app.winX + 20;
+                pt.y = g_app.winY + 20;
+            }
+            ShowContextMenu(pt);
+            return 0;
+        }
+
+        case WM_APP_TRAY_ICON: {
+            UINT ev = LOWORD(lParam);
+            if (ev == WM_LBUTTONUP || ev == NIN_SELECT || ev == NIN_BALLOONUSERCLICK) {
+                OpenOrFocusDetails();
+            } else if (ev == WM_LBUTTONDBLCLK) {
+                OpenSyncCenter();
+            } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                ShowContextMenu(pt);
+            }
+            return 0;
+        }
+
+        case WM_TIMER: {
+            if (wParam == IDT_ANIM) {
+                StepAnimation();
+            } else if (wParam == IDT_ZORDER_GUARD) {
+                if (!g_app.trackingClick) {
+                    EnforceDesktopZOrder();
+                }
+            } else if (wParam == IDT_ZORDER_SETTLE) {
+                KillTimer(hwnd, IDT_ZORDER_SETTLE);
+                if (!g_app.trackingClick) {
+                    EnforceDesktopZOrder();
+                }
+            } else if (wParam == IDT_DEMO_STEP) {
+                AdvanceDemoPhase();
+            }
+            return 0;
+        }
+
+        case WM_SETTINGCHANGE: {
+            if (lParam && _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
+                RenderNow(false);
+            }
+            return 0;
+        }
+
+        case WM_POWERBROADCAST: {
+            if (!g_app.demoMode &&
+                (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
+                g_app.monitor.OnSystemWakeOrNetworkChange();
+            }
+            return TRUE;
+        }
+
+        case WM_APP_NET_CHANGE: {
+            if (!g_app.demoMode) {
+                g_app.monitor.OnSystemWakeOrNetworkChange();
+            }
+            return 0;
+        }
+
+        case WM_QUERYENDSESSION: {
+            if (!g_app.demoMode && g_app.settings.shutdownGuard &&
+                g_app.latestSnap.cscEnabled && g_app.latestSnap.cscActive &&
+                g_app.latestSnap.dirtyCount > 0) {
+                UpdateShutdownBlockReasonFromSnapshot(g_app.latestSnap);
+                if (g_app.latestSnap.serverReachable && !g_app.monitor.IsPaused()) {
+                    g_app.monitor.TriggerManualSync();
+                }
+                return FALSE;
+            }
+            return TRUE;
+        }
+
+        case WM_ENDSESSION: {
+            if (wParam) {
+                DestroyWindow(hwnd);
+            }
+            return 0;
+        }
+
+        case WM_DISPLAYCHANGE: {
+            g_app.dpi = GetWindowDpiSafe(hwnd);
+            WidgetPixelSize sz = ComputeWidgetPixelSize(g_app.settings, g_app.dpi);
+            ClampCoordinatesToVirtualScreen(g_app.winX, g_app.winY, sz.width, sz.height);
+            RenderNow(true);
+            EnforceDesktopZOrder();
+            return 0;
+        }
+
+        case WM_DPICHANGED: {
+            g_app.dpi = HIWORD(wParam) ? HIWORD(wParam) : GetWindowDpiSafe(hwnd);
+            const auto *suggested = reinterpret_cast<const RECT *>(lParam);
+            if (suggested) {
+                g_app.winX = suggested->left;
+                g_app.winY = suggested->top;
+            }
+            RenderNow(true);
+            return 0;
+        }
+
+        case WM_APP_SYNC_UPDATE: {
+            SyncSnapshot snap = g_app.monitor.GetSnapshot();
+            ApplySnapshotToAnimationTargets(snap);
+            return 0;
+        }
+
+        case WM_APP_DETAILS_SYNC_NOW: {
+            TriggerSyncNow();
+            return 0;
+        }
+
+        case WM_APP_DETAILS_TOGGLE_PAUSE: {
+            TogglePauseSync();
+            return 0;
+        }
+
+        case WM_APP_DETAILS_OPEN_SYNC_CENTER: {
+            OpenSyncCenter();
+            return 0;
+        }
+
+        case WM_APP_DETAILS_CLOSED: {
+            g_app.detailsHwnd = nullptr;
+            return 0;
+        }
+
+        case WM_APP_SETTINGS_PREVIEW: {
+            auto *incoming = reinterpret_cast<AppSettings *>(lParam);
+            if (incoming) {
+                incoming->hasSavedPos = g_app.settings.hasSavedPos;
+                incoming->posX = g_app.settings.posX;
+                incoming->posY = g_app.settings.posY;
+                g_app.settings = *incoming;
+                delete incoming;
+
+                g_app.settings.Clamp();
+                WidgetPixelSize sz = ComputeWidgetPixelSize(g_app.settings, g_app.dpi);
+                ClampCoordinatesToVirtualScreen(g_app.winX, g_app.winY, sz.width, sz.height);
+                ApplyDisplayModeVisibility();
+                UpdateShutdownBlockReasonFromSnapshot(g_app.latestSnap);
+
+                if (wParam != 0) {
+                    SaveSettings(g_app.settings);
+                    if (!g_app.demoMode) {
+                        g_app.monitor.UpdateSettings(g_app.settings);
+                    }
+                }
+            }
+            return 0;
+        }
+
+        case WM_APP_SETTINGS_RESET_POS: {
+            WidgetPixelSize sz = ComputeWidgetPixelSize(g_app.settings, g_app.dpi);
+            RECT work{};
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+            g_app.winX = work.right - sz.width - MulDiv(36, static_cast<int>(g_app.dpi), 96);
+            g_app.winY = work.top + MulDiv(28, static_cast<int>(g_app.dpi), 96);
+            g_app.settings.hasSavedPos = true;
+            g_app.settings.posX = g_app.winX;
+            g_app.settings.posY = g_app.winY;
+            SaveSettings(g_app.settings);
+            RenderNow(true);
+            EnforceDesktopZOrder();
+            return 0;
+        }
+
+        case WM_APP_SETTINGS_CLOSED: {
+            g_app.settingsHwnd = nullptr;
+            return 0;
+        }
+
+        case WM_DESTROY: {
+            KillTimer(hwnd, IDT_ANIM);
+            KillTimer(hwnd, IDT_ZORDER_GUARD);
+            KillTimer(hwnd, IDT_ZORDER_SETTLE);
+            KillTimer(hwnd, IDT_DEMO_STEP);
+            SetShutdownGuardState(false, L"");
+            UnregisterNetworkChangeListener();
+            RemoveTrayIcon();
+            if (g_app.fgHook) {
+                UnhookWinEvent(g_app.fgHook);
+                g_app.fgHook = nullptr;
+            }
+            if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
+                DestroyWindow(g_app.settingsHwnd);
+                g_app.settingsHwnd = nullptr;
+            }
+            if (g_app.detailsHwnd && IsWindow(g_app.detailsHwnd)) {
+                DestroyWindow(g_app.detailsHwnd);
+                g_app.detailsHwnd = nullptr;
+            }
+            g_app.monitor.Stop();
+            PostQuitMessage(0);
+            return 0;
+        }
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool HasCmdFlag(int argc, LPWSTR *argv, LPCWSTR flag) {
+    for (int i = 1; i < argc; ++i) {
+        if (_wcsicmp(argv[i], flag) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::wstring GetCmdFlagValue(int argc, LPWSTR *argv, LPCWSTR flag) {
+    for (int i = 1; i < argc; ++i) {
+        if (_wcsicmp(argv[i], flag) == 0 && i + 1 < argc) {
+            return argv[i + 1];
+        }
+    }
+    return L"";
+}
+
+void WriteStdoutUtf8(const std::string &data) {
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    bool attached = false;
+    if (!hOut || hOut == INVALID_HANDLE_VALUE || GetFileType(hOut) == FILE_TYPE_UNKNOWN) {
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            attached = true;
+            hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        }
+    }
+    if (hOut && hOut != INVALID_HANDLE_VALUE) {
+        std::string line = data + "\n";
+        DWORD written = 0;
+        WriteFile(hOut, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    }
+    if (attached) {
+        FreeConsole();
+    }
+}
+
+}  // namespace
+
+}  // namespace synccrest
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
+    using namespace synccrest;
+
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool wantExit = argv && HasCmdFlag(argc, argv, L"--exit");
+    bool wantSettings = argv && HasCmdFlag(argc, argv, L"--settings");
+    bool wantStatusJson = argv && HasCmdFlag(argc, argv, L"--status-json");
+    bool wantDemo = argv && HasCmdFlag(argc, argv, L"--demo");
+    std::wstring demoStateArg = argv ? GetCmdFlagValue(argc, argv, L"--demo-state") : L"";
+    if (!demoStateArg.empty()) {
+        wantDemo = true;
+    }
+    if (argv) {
+        LocalFree(argv);
+    }
+
+    if (wantExit) {
+        StopRunningWidgetInstances(3500);
+        return 0;
+    }
+
+    if (wantStatusJson) {
+        HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        WSADATA wsaData{};
+        bool wsaInit = (WSAStartup(MAKEWORD(2, 2), &wsaData) == 0);
+
+        AppSettings cfg = LoadSettings();
+        std::string json;
+        QueryOneShotStatusJson(cfg, json);
+        WriteStdoutUtf8(json);
+
+        if (wsaInit) WSACleanup();
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        return 0;
+    }
+
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, APP_MUTEX_NAME);
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (wantSettings) {
+            UINT openMsg = RegisterWindowMessageW(APP_SETTINGS_MSG_NAME);
+            HWND existing = FindWindowW(APP_WND_CLASS, nullptr);
+            if (existing && openMsg) {
+                PostMessageW(existing, openMsg, 0, 0);
+            }
+        }
+        CloseHandle(mutex);
+        return 0;
+    }
+
+    SetProcessShutdownParameters(0x3FF, 0);
+
+    HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    WSADATA wsaData{};
+    bool wsaInit = (WSAStartup(MAKEWORD(2, 2), &wsaData) == 0);
+
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_WIN95_CLASSES | ICC_BAR_CLASSES | ICC_UPDOWN_CLASS | ICC_LISTVIEW_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    Gdiplus::GdiplusStartupInput gdiInput;
+    ULONG_PTR gdiToken = 0;
+    Gdiplus::GdiplusStartup(&gdiToken, &gdiInput, nullptr);
+
+    g_app.demoMode = wantDemo;
+    g_app.demoFixedState = demoStateArg;
+    g_app.settings = LoadSettings();
+    if (!g_app.settings.syncOnStartup) {
+        g_app.targetLeftFill = 1.0f;
+        g_app.targetRightFill = 1.0f;
+        g_app.targetColor = 0xFF2ECC71u;
+    }
+    g_app.msgShutdown = RegisterWindowMessageW(APP_SHUTDOWN_MSG_NAME);
+    g_app.msgOpenSettings = RegisterWindowMessageW(APP_SETTINGS_MSG_NAME);
+    g_app.msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = WidgetWndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = APP_WND_CLASS;
+    wc.hIcon = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    if (!RegisterClassExW(&wc)) {
+        if (gdiToken) Gdiplus::GdiplusShutdown(gdiToken);
+        if (wsaInit) WSACleanup();
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
+
+    DWORD initialStyle = WS_POPUP;
+    if (g_app.settings.displayMode != DISPLAY_TRAY) {
+        initialStyle |= WS_VISIBLE;
+    }
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        APP_WND_CLASS, APP_NAME, initialStyle,
+        40, 40, 136, 108, nullptr, nullptr, hInstance, nullptr);
+
+    if (!hwnd) {
+        if (gdiToken) Gdiplus::GdiplusShutdown(gdiToken);
+        if (wsaInit) WSACleanup();
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
+
+    if (wantSettings) {
+        OpenOrFocusSettings();
+    }
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd) &&
+            IsDialogMessageW(g_app.settingsHwnd, &msg)) {
+            continue;
+        }
+        if (g_app.detailsHwnd && IsWindow(g_app.detailsHwnd) &&
+            IsDialogMessageW(g_app.detailsHwnd, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (gdiToken) Gdiplus::GdiplusShutdown(gdiToken);
+    if (wsaInit) WSACleanup();
+    if (SUCCEEDED(comHr)) CoUninitialize();
+    if (mutex) CloseHandle(mutex);
+    return static_cast<int>(msg.wParam);
+}

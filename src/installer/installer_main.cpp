@@ -1,0 +1,985 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <commctrl.h>
+#include <objbase.h>
+#include <gdiplus.h>
+#include <exdisp.h>
+#include <knownfolders.h>
+#include <servprov.h>
+#include <shellapi.h>
+#include <shldisp.h>
+#include <shlguid.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <wchar.h>
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+
+#include "../common/app_info.h"
+#include "../common/csc_helper.h"
+
+namespace synccrest {
+
+namespace {
+
+enum CtrlIds : int {
+    IDC_BANNER = 4001,
+    IDC_LBL_PREFLIGHT = 4002,
+    IDC_ED_INSTALL_DIR = 4003,
+    IDC_BTN_BROWSE = 4004,
+    IDC_CHK_STARTUP = 4005,
+    IDC_CHK_SHORTCUT = 4006,
+    IDC_CHK_ENABLE_CSC = 4007,
+    IDC_CHK_LAUNCH = 4008,
+    IDC_PROGRESS = 4009,
+    IDC_LBL_PROGRESS = 4010,
+    IDC_BTN_INSTALL = 4011,
+    IDC_BTN_CANCEL = 4012
+};
+
+template <typename T>
+struct OptValue {
+    bool set = false;
+    T value{};
+};
+
+struct InstallOptions {
+    bool silent = false;
+    bool addStartup = true;
+    bool addShortcut = true;
+    bool enableCscIfDisabled = true;
+    bool launchAfter = true;
+    std::wstring installDir;
+
+    // Optional HKLM default overrides from silent install switches
+    OptValue<int> displayMode;      // 0=Both, 1=Desktop, 2=Tray
+    OptValue<int> bgStyle;          // 0=Auto, 1=None, 2=Dark, 3=Light
+    OptValue<int> bgOpacity;        // 0..100
+    OptValue<int> scalePercent;     // 50..250
+    OptValue<bool> lockPosition;
+    OptValue<bool> shutdownGuard;
+    OptValue<bool> showNotifications;
+    OptValue<std::wstring> monitoredPath;
+    OptValue<int> pollSeconds;      // 2..60
+    OptValue<int> conflictPolicy;   // 0=Log, 1=Latest, 2=Local, 3=Remote
+};
+
+struct InstallResult {
+    bool success = false;
+    bool rebootRequired = false;
+    std::wstring errorMsg;
+};
+
+struct InstallerUiState {
+    InstallOptions opts;
+    CscStatus csc;
+    ServiceStatusInfo wmiSvc;
+    UINT dpi = 96;
+    HFONT uiFont = nullptr;
+    HFONT boldFont = nullptr;
+    bool installing = false;
+};
+
+InstallerUiState g_inst;
+
+int S(int px, UINT dpi) {
+    return MulDiv(px, static_cast<int>(dpi), 96);
+}
+
+UINT GetWindowDpiSafe(HWND hwnd) {
+    return GetDpiForWindowCompat(hwnd);
+}
+
+std::wstring GetDefaultInstallDir() {
+    PWSTR pf = nullptr;
+    std::wstring base = L"C:\\Program Files";
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &pf)) && pf) {
+        base = pf;
+        CoTaskMemFree(pf);
+    }
+    return base + L"\\" + INSTALL_SUBDIR;
+}
+
+std::wstring TrimTrailingSlash(std::wstring p) {
+    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) {
+        p.pop_back();
+    }
+    return p;
+}
+
+bool ExtractResourceToFile(int resId, const std::wstring &destPath, DWORD &outSize,
+                           std::wstring &outErr) {
+    HRSRC hrsrc = FindResourceW(nullptr, MAKEINTRESOURCEW(resId), RT_RCDATA);
+    if (!hrsrc) {
+        outErr = L"Embedded installation payload resource missing.";
+        return false;
+    }
+    DWORD size = SizeofResource(nullptr, hrsrc);
+    HGLOBAL hglob = LoadResource(nullptr, hrsrc);
+    if (!hglob || size == 0) {
+        outErr = L"Failed to load embedded installation payload.";
+        return false;
+    }
+    const void *data = LockResource(hglob);
+    if (!data) {
+        outErr = L"Failed to lock embedded installation payload.";
+        return false;
+    }
+
+    HANDLE hFile = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        wchar_t buf[512]{};
+        _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
+                     L"Failed to write file:\n%s\n(Error %lu)", destPath.c_str(), GetLastError());
+        outErr = buf;
+        return false;
+    }
+
+    DWORD written = 0;
+    BOOL ok = WriteFile(hFile, data, size, &written, nullptr);
+    DWORD writeErr = GetLastError();
+    FlushFileBuffers(hFile);
+    CloseHandle(hFile);
+
+    if (!ok || written != size) {
+        wchar_t buf[512]{};
+        _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
+                     L"Incomplete write to %s (wrote %lu of %lu bytes, error %lu).",
+                     destPath.c_str(), written, size, writeErr);
+        outErr = buf;
+        return false;
+    }
+
+    outSize = size;
+    return true;
+}
+
+bool CreateShortcutFile(const std::wstring &lnkPath, const std::wstring &targetExe,
+                        const std::wstring &workDir, const std::wstring &desc) {
+    IShellLinkW *psl = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_IShellLinkW, reinterpret_cast<void **>(&psl));
+    if (FAILED(hr) || !psl) {
+        return false;
+    }
+
+    psl->SetPath(targetExe.c_str());
+    psl->SetWorkingDirectory(workDir.c_str());
+    psl->SetDescription(desc.c_str());
+    psl->SetIconLocation(targetExe.c_str(), 0);
+
+    IPersistFile *ppf = nullptr;
+    hr = psl->QueryInterface(IID_IPersistFile, reinterpret_cast<void **>(&ppf));
+    bool ok = false;
+    if (SUCCEEDED(hr) && ppf) {
+        ok = SUCCEEDED(ppf->Save(lnkPath.c_str(), TRUE));
+        ppf->Release();
+    }
+    psl->Release();
+    return ok;
+}
+
+void WriteRegStr(HKEY hKey, LPCWSTR name, const std::wstring &val) {
+    DWORD bytes = static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t));
+    RegSetValueExW(hKey, name, 0, REG_SZ, reinterpret_cast<const BYTE *>(val.c_str()), bytes);
+}
+
+void WriteRegDword(HKEY hKey, LPCWSTR name, DWORD val) {
+    RegSetValueExW(hKey, name, 0, REG_DWORD, reinterpret_cast<const BYTE *>(&val), sizeof(val));
+}
+
+void ApplyCliDefaultsToRegistry(const InstallOptions &opts) {
+    bool anySet = opts.displayMode.set || opts.bgStyle.set || opts.bgOpacity.set ||
+                  opts.scalePercent.set || opts.lockPosition.set || opts.shutdownGuard.set ||
+                  opts.showNotifications.set || opts.monitoredPath.set || opts.pollSeconds.set ||
+                  opts.conflictPolicy.set;
+    if (!anySet) {
+        return;
+    }
+
+    auto writeToKey = [&](HKEY root, REGSAM extraFlags) {
+        HKEY hKey = nullptr;
+        if (RegCreateKeyExW(root, REG_SETTINGS_KEY, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                            KEY_WRITE | extraFlags, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+            if (opts.displayMode.set) WriteRegDword(hKey, L"DisplayMode", static_cast<DWORD>(opts.displayMode.value));
+            if (opts.bgStyle.set) WriteRegDword(hKey, L"BgStyle", static_cast<DWORD>(opts.bgStyle.value));
+            if (opts.bgOpacity.set) WriteRegDword(hKey, L"BgOpacity", static_cast<DWORD>(opts.bgOpacity.value));
+            if (opts.scalePercent.set) WriteRegDword(hKey, L"ScalePercent", static_cast<DWORD>(opts.scalePercent.value));
+            if (opts.lockPosition.set) WriteRegDword(hKey, L"LockPosition", opts.lockPosition.value ? 1u : 0u);
+            if (opts.shutdownGuard.set) WriteRegDword(hKey, L"ShutdownGuard", opts.shutdownGuard.value ? 1u : 0u);
+            if (opts.showNotifications.set) WriteRegDword(hKey, L"ShowNotifications", opts.showNotifications.value ? 1u : 0u);
+            if (opts.monitoredPath.set) WriteRegStr(hKey, L"MonitoredPath", opts.monitoredPath.value);
+            if (opts.pollSeconds.set) WriteRegDword(hKey, L"PollSeconds", static_cast<DWORD>(opts.pollSeconds.value));
+            if (opts.conflictPolicy.set) WriteRegDword(hKey, L"ConflictPolicy", static_cast<DWORD>(opts.conflictPolicy.value));
+            RegCloseKey(hKey);
+        }
+    };
+
+    // Write machine defaults under HKLM; also update current user's overrides if requested on this host
+    writeToKey(HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY);
+    writeToKey(HKEY_CURRENT_USER, 0);
+}
+
+bool LaunchViaExplorerShellExecute(const std::wstring &exePath, const std::wstring &workDir) {
+    IShellWindows *shellWindows = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                                  IID_IShellWindows, reinterpret_cast<void **>(&shellWindows));
+    if (FAILED(hr) || !shellWindows) {
+        return false;
+    }
+
+    VARIANT vEmpty;
+    VariantInit(&vEmpty);
+    LONG hwndDesktop = 0;
+    IDispatch *dispDesktop = nullptr;
+    hr = shellWindows->FindWindowSW(&vEmpty, &vEmpty, SWC_DESKTOP, &hwndDesktop,
+                                    SWFO_NEEDDISPATCH, &dispDesktop);
+
+    bool launched = false;
+    if (SUCCEEDED(hr) && dispDesktop) {
+        IServiceProvider *sp = nullptr;
+        if (SUCCEEDED(dispDesktop->QueryInterface(IID_IServiceProvider,
+                                                 reinterpret_cast<void **>(&sp))) &&
+            sp) {
+            IShellBrowser *browser = nullptr;
+            if (SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser,
+                                           reinterpret_cast<void **>(&browser))) &&
+                browser) {
+                IShellView *view = nullptr;
+                if (SUCCEEDED(browser->QueryActiveShellView(&view)) && view) {
+                    IDispatch *dispBg = nullptr;
+                    if (SUCCEEDED(view->GetItemObject(SVGIO_BACKGROUND, IID_IDispatch,
+                                                      reinterpret_cast<void **>(&dispBg))) &&
+                        dispBg) {
+                        IShellFolderViewDual *sfv = nullptr;
+                        if (SUCCEEDED(dispBg->QueryInterface(IID_IShellFolderViewDual,
+                                                             reinterpret_cast<void **>(&sfv))) &&
+                            sfv) {
+                            IDispatch *dispApp = nullptr;
+                            if (SUCCEEDED(sfv->get_Application(&dispApp)) && dispApp) {
+                                IShellDispatch2 *sd2 = nullptr;
+                                if (SUCCEEDED(dispApp->QueryInterface(
+                                        IID_IShellDispatch2, reinterpret_cast<void **>(&sd2))) &&
+                                    sd2) {
+                                    BSTR bstrExe = SysAllocString(exePath.c_str());
+                                    BSTR bstrDir = SysAllocString(workDir.c_str());
+                                    BSTR bstrOp = SysAllocString(L"open");
+                                    VARIANT vArgs, vDir, vOp, vShow;
+                                    VariantInit(&vArgs);
+                                    VariantInit(&vDir);
+                                    VariantInit(&vOp);
+                                    VariantInit(&vShow);
+                                    if (bstrDir) {
+                                        vDir.vt = VT_BSTR;
+                                        vDir.bstrVal = bstrDir;
+                                    }
+                                    if (bstrOp) {
+                                        vOp.vt = VT_BSTR;
+                                        vOp.bstrVal = bstrOp;
+                                    }
+                                    vShow.vt = VT_I4;
+                                    vShow.lVal = SW_SHOWNORMAL;
+
+                                    if (bstrExe &&
+                                        SUCCEEDED(sd2->ShellExecute(bstrExe, vArgs, vDir, vOp,
+                                                                    vShow))) {
+                                        launched = true;
+                                    }
+
+                                    if (bstrExe) SysFreeString(bstrExe);
+                                    VariantClear(&vArgs);
+                                    VariantClear(&vDir);
+                                    VariantClear(&vOp);
+                                    VariantClear(&vShow);
+                                    sd2->Release();
+                                }
+                                dispApp->Release();
+                            }
+                            sfv->Release();
+                        }
+                        dispBg->Release();
+                    }
+                    view->Release();
+                }
+                browser->Release();
+            }
+            sp->Release();
+        }
+        dispDesktop->Release();
+    }
+
+    shellWindows->Release();
+    return launched;
+}
+
+bool LaunchDeElevatedAsInteractiveUser(const std::wstring &exePath, const std::wstring &workDir) {
+    // Tier 1: Ask non-elevated Explorer desktop shell to launch the widget directly (zero seclogon needed).
+    if (LaunchViaExplorerShellExecute(exePath, workDir)) {
+        return true;
+    }
+
+    // Tier 2: Start Secondary Logon if idle and duplicate Explorer's primary token.
+    EnsureServiceRunning(L"seclogon", 2500);
+    HWND shellWnd = GetShellWindow();
+    if (shellWnd) {
+        DWORD shellPid = 0;
+        GetWindowThreadProcessId(shellWnd, &shellPid);
+        if (shellPid != 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellPid);
+            if (hProc) {
+                HANDLE hTok = nullptr;
+                if (OpenProcessToken(hProc, TOKEN_DUPLICATE, &hTok)) {
+                    HANDLE hPrimary = nullptr;
+                    if (DuplicateTokenEx(hTok,
+                                         TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY |
+                                             TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                                         nullptr, SecurityImpersonation, TokenPrimary,
+                                         &hPrimary)) {
+                        const DWORD logonAttempts[] = {0u, LOGON_WITH_PROFILE};
+                        for (DWORD logonFlags : logonAttempts) {
+                            STARTUPINFOW si{};
+                            si.cb = sizeof(si);
+                            PROCESS_INFORMATION pi{};
+                            std::wstring cmd = L"\"" + exePath + L"\"";
+                            if (CreateProcessWithTokenW(
+                                    hPrimary, logonFlags, exePath.c_str(), &cmd[0],
+                                    DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                                    nullptr, workDir.c_str(), &si, &pi)) {
+                                CloseHandle(pi.hThread);
+                                CloseHandle(pi.hProcess);
+                                CloseHandle(hPrimary);
+                                CloseHandle(hTok);
+                                CloseHandle(hProc);
+                                return true;
+                            }
+                        }
+                        CloseHandle(hPrimary);
+                    }
+                    CloseHandle(hTok);
+                }
+                CloseHandle(hProc);
+            }
+        }
+    }
+
+    // Tier 3: Last-resort ShellExecuteW fallback.
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", exePath.c_str(), nullptr,
+                                  workDir.c_str(), SW_SHOWNORMAL);
+    return reinterpret_cast<INT_PTR>(res) > 32;
+}
+
+void SetProgressStep(HWND hwnd, int pct, LPCWSTR text) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    SendDlgItemMessageW(hwnd, IDC_PROGRESS, PBM_SETPOS, pct, 0);
+    SetDlgItemTextW(hwnd, IDC_LBL_PROGRESS, text);
+    UpdateWindow(hwnd);
+}
+
+InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
+    InstallResult res;
+    std::wstring dir = TrimTrailingSlash(opts.installDir);
+    if (dir.empty()) {
+        res.errorMsg = L"Installation directory cannot be empty.";
+        return res;
+    }
+
+    SetProgressStep(progressHwnd, 12, L"Stopping any running instances...");
+    StopRunningWidgetInstances(3500);
+
+    SetProgressStep(progressHwnd, 25, L"Checking WMI & Offline Files prerequisites...");
+    EnsureServiceRunning(L"Winmgmt", 5000);
+
+    CscStatus csc = QueryOfflineFilesStatus();
+    if (!csc.enabled && opts.enableCscIfDisabled) {
+        bool reboot = false;
+        DWORD err = EnableOfflineFiles(true, &reboot);
+        if (err == ERROR_SUCCESS && reboot) {
+            res.rebootRequired = true;
+        }
+    } else if (csc.enabled && !csc.active) {
+        res.rebootRequired = true;
+    }
+
+    SetProgressStep(progressHwnd, 42, L"Creating program directory...");
+    int dirRc = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    if (dirRc != ERROR_SUCCESS && dirRc != ERROR_ALREADY_EXISTS && dirRc != ERROR_FILE_EXISTS) {
+        wchar_t buf[512]{};
+        _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
+                     L"Failed to create directory:\n%s\n(Error %d)", dir.c_str(), dirRc);
+        res.errorMsg = buf;
+        return res;
+    }
+
+    SetProgressStep(progressHwnd, 58, L"Installing application files...");
+    std::wstring appExe = dir + L"\\" + APP_EXE_NAME;
+    std::wstring uninstExe = dir + L"\\" + UNINSTALL_EXE_NAME;
+    DWORD appBytes = 0;
+    DWORD uninstBytes = 0;
+    if (!ExtractResourceToFile(IDR_APP_EXE, appExe, appBytes, res.errorMsg)) {
+        return res;
+    }
+    if (!ExtractResourceToFile(IDR_UNINSTALL_EXE, uninstExe, uninstBytes, res.errorMsg)) {
+        return res;
+    }
+
+    SetProgressStep(progressHwnd, 74, L"Applying configuration & registering shortcuts...");
+    ApplyCliDefaultsToRegistry(opts);
+
+    HKEY runKey = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_RUN_KEY, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                        KEY_WRITE | KEY_WOW64_64KEY, nullptr, &runKey, nullptr) == ERROR_SUCCESS) {
+        if (opts.addStartup) {
+            WriteRegStr(runKey, REG_RUN_VALUE, L"\"" + appExe + L"\"");
+        } else {
+            RegDeleteValueW(runKey, REG_RUN_VALUE);
+        }
+        RegCloseKey(runKey);
+    }
+
+    if (opts.addShortcut) {
+        PWSTR commonPrograms = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_CommonPrograms, 0, nullptr, &commonPrograms)) &&
+            commonPrograms) {
+            std::wstring menuDir = std::wstring(commonPrograms) + L"\\" + STARTMENU_SUBDIR;
+            SHCreateDirectoryExW(nullptr, menuDir.c_str(), nullptr);
+            CreateShortcutFile(menuDir + L"\\" + SHORTCUT_NAME, appExe, dir,
+                               L"SyncCrest - Desktop & tray sync status indicator for Windows Offline Files");
+            CreateShortcutFile(menuDir + L"\\" + UNINSTALL_SHORTCUT_NAME, uninstExe, dir,
+                               L"Uninstall SyncCrest");
+            CoTaskMemFree(commonPrograms);
+        }
+    }
+
+    HKEY uninstKey = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_UNINSTALL_KEY, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                        KEY_WRITE | KEY_WOW64_64KEY, nullptr, &uninstKey, nullptr) == ERROR_SUCCESS) {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t dateStr[16]{};
+        _snwprintf_s(dateStr, ARRAYSIZE(dateStr), _TRUNCATE, L"%04d%02d%02d",
+                     st.wYear, st.wMonth, st.wDay);
+        DWORD estKb = (appBytes + uninstBytes + 1023u) / 1024u;
+
+        WriteRegStr(uninstKey, L"DisplayName", APP_NAME);
+        WriteRegStr(uninstKey, L"DisplayVersion", APP_VERSION_STR);
+        WriteRegStr(uninstKey, L"Publisher", APP_PUBLISHER);
+        WriteRegStr(uninstKey, L"URLInfoAbout", APP_REPO_URL);
+        WriteRegStr(uninstKey, L"DisplayIcon", appExe + L",0");
+        WriteRegStr(uninstKey, L"InstallLocation", dir);
+        WriteRegStr(uninstKey, L"UninstallString", L"\"" + uninstExe + L"\"");
+        WriteRegStr(uninstKey, L"QuietUninstallString", L"\"" + uninstExe + L"\" /S");
+        WriteRegStr(uninstKey, L"InstallDate", dateStr);
+        WriteRegStr(uninstKey, L"Comments",
+                    L"Lightweight desktop & system tray sync arc indicator for Windows Offline Files (CSC).");
+        WriteRegDword(uninstKey, L"EstimatedSize", estKb);
+        WriteRegDword(uninstKey, L"VersionMajor", 1);
+        WriteRegDword(uninstKey, L"VersionMinor", 0);
+        WriteRegDword(uninstKey, L"NoModify", 1);
+        WriteRegDword(uninstKey, L"NoRepair", 1);
+        RegCloseKey(uninstKey);
+    }
+
+    SetProgressStep(progressHwnd, 90, L"Launching SyncCrest...");
+    if (opts.launchAfter) {
+        LaunchDeElevatedAsInteractiveUser(appExe, dir);
+    }
+
+    SetProgressStep(progressHwnd, 100, L"Installation complete.");
+    res.success = true;
+    return res;
+}
+
+void PaintHeaderBanner(HWND hwnd, HDC hdc) {
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    UINT d = g_inst.dpi;
+    float s = static_cast<float>(d) / 96.0f;
+
+    Gdiplus::Bitmap bmp(w, h, PixelFormat32bppARGB);
+    Gdiplus::Graphics g(&bmp);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+    // Dark obsidian gradient header matching SyncCrest dark aesthetic
+    Gdiplus::LinearGradientBrush bgBrush(
+        Gdiplus::Point(0, 0), Gdiplus::Point(w, h),
+        Gdiplus::Color(255, 17, 22, 31), Gdiplus::Color(255, 28, 36, 51));
+    g.FillRectangle(&bgBrush, 0, 0, w, h);
+
+    // Subtle tri-accent bottom rule
+    Gdiplus::Pen accentPen(Gdiplus::Color(230, 34, 197, 94), (std::max)(2.0f, 2.0f * s));
+    g.DrawLine(&accentPen, 0.0f, static_cast<float>(h - 1), static_cast<float>(w),
+               static_cast<float>(h - 1));
+
+    // Logo 2 Tri-State Sync Crest emblem on left
+    float badgePad = 12.0f * s;
+    float badgeSz = static_cast<float>(h) - badgePad * 2.0f;
+    Gdiplus::RectF arcRect(badgePad + 4.0f * s, badgePad + 7.0f * s,
+                           badgeSz - 8.0f * s, badgeSz - 8.0f * s);
+
+    float arcThick = 5.4f * s;
+    Gdiplus::Pen yellowPen(Gdiplus::Color(255, 241, 196, 15), arcThick);
+    yellowPen.SetStartCap(Gdiplus::LineCapRound);
+    g.DrawArc(&yellowPen, arcRect, 162.0f, 62.0f);
+
+    Gdiplus::Pen greenPen(Gdiplus::Color(255, 34, 197, 94), arcThick);
+    g.DrawArc(&greenPen, arcRect, 232.0f, 76.0f);
+
+    Gdiplus::Pen redPen(Gdiplus::Color(255, 231, 76, 60), arcThick);
+    redPen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawArc(&redPen, arcRect, 316.0f, 62.0f);
+
+    // Center mini dot under arch
+    float cx = arcRect.X + arcRect.Width * 0.5f;
+    float cy = arcRect.Y + arcRect.Height * 0.55f;
+    Gdiplus::SolidBrush dotBrush(Gdiplus::Color(245, 248, 250, 252));
+    g.FillEllipse(&dotBrush, cx - 3.5f * s, cy - 3.5f * s, 7.0f * s, 7.0f * s);
+
+    // Title & subtitle
+    Gdiplus::FontFamily fam(L"Segoe UI");
+    Gdiplus::Font titleFont(&fam, 17.5f * s, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font subFont(&fam, 11.5f * s, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::SolidBrush whiteBrush(Gdiplus::Color(255, 248, 250, 252));
+    Gdiplus::SolidBrush mutedBrush(Gdiplus::Color(225, 168, 182, 204));
+
+    float textX = badgePad + badgeSz + 12.0f * s;
+    g.DrawString(L"SyncCrest Setup", -1, &titleFont,
+                 Gdiplus::PointF(textX, 13.0f * s), &whiteBrush);
+    g.DrawString(L"Version 1.0.0  \u2022  Windows Offline Files Indicator  \u2022  GPL-3.0", -1,
+                 &subFont, Gdiplus::PointF(textX, 39.0f * s), &mutedBrush);
+
+    Gdiplus::Graphics out(hdc);
+    out.DrawImage(&bmp, 0, 0);
+}
+
+LRESULT CALLBACK BannerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        PaintHeaderBanner(hwnd, hdc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) {
+        return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+std::wstring BuildPreflightSummary() {
+    std::wstring s;
+    s += L"• Runtime Dependencies: Native Win32 x64 (none required) — Ready\r\n";
+    s += L"• WMI Service (Winmgmt): ";
+    s += g_inst.wmiSvc.running ? L"Running\r\n" : L"Stopped (will start automatically)\r\n";
+    s += L"• Windows Offline Files (CSC): ";
+    if (g_inst.csc.enabled && g_inst.csc.active) {
+        s += L"Enabled & Active";
+    } else if (g_inst.csc.enabled) {
+        s += L"Enabled (reboot required to activate)";
+    } else if (g_inst.csc.apiAvailable) {
+        s += L"Disabled (installer can enable)";
+    } else {
+        s += L"Not available on this Windows SKU";
+    }
+    return s;
+}
+
+void BrowseForInstallDir(HWND parent) {
+    BROWSEINFOW bi{};
+    bi.hwndOwner = parent;
+    bi.lpszTitle = L"Select installation folder for SyncCrest:";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (pidl) {
+        wchar_t path[MAX_PATH]{};
+        if (SHGetPathFromIDListW(pidl, path)) {
+            std::wstring chosen = TrimTrailingSlash(path);
+            if (_wcsicmp(PathFindFileNameW(chosen.c_str()), INSTALL_SUBDIR) != 0) {
+                chosen += L"\\";
+                chosen += INSTALL_SUBDIR;
+            }
+            SetDlgItemTextW(parent, IDC_ED_INSTALL_DIR, chosen.c_str());
+        }
+        CoTaskMemFree(pidl);
+    }
+}
+
+LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CREATE: {
+            HINSTANCE inst = GetModuleHandleW(nullptr);
+            g_inst.dpi = GetWindowDpiSafe(hwnd);
+            UINT d = g_inst.dpi;
+
+            g_inst.uiFont = CreateFontW(-MulDiv(9, static_cast<int>(d), 72), 0, 0, 0, FW_NORMAL,
+                                        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+            g_inst.boldFont = CreateFontW(-MulDiv(9, static_cast<int>(d), 72), 0, 0, 0, FW_SEMIBOLD,
+                                          FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                          CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                          DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+
+            auto applyFont = [&](HWND h, HFONT f) {
+                SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+            };
+
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            int clientW = client.right - client.left;
+
+            CreateWindowExW(0, L"SyncCrest_InstallBanner", nullptr,
+                            WS_CHILD | WS_VISIBLE,
+                            0, 0, clientW, S(74, d), hwnd,
+                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BANNER)), inst, nullptr);
+
+            HWND grpPre = CreateWindowExW(0, L"BUTTON", L"System Readiness Check",
+                                          WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                          S(16, d), S(86, d), S(456, d), S(82, d), hwnd,
+                                          nullptr, inst, nullptr);
+            applyFont(grpPre, g_inst.boldFont);
+
+            HWND lblPre = CreateWindowExW(0, L"STATIC", BuildPreflightSummary().c_str(),
+                                          WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                                          S(28, d), S(106, d), S(432, d), S(56, d), hwnd,
+                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LBL_PREFLIGHT)),
+                                          inst, nullptr);
+            applyFont(lblPre, g_inst.uiFont);
+
+            HWND grpDir = CreateWindowExW(0, L"BUTTON", L"Destination Folder",
+                                          WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                          S(16, d), S(176, d), S(456, d), S(62, d), hwnd,
+                                          nullptr, inst, nullptr);
+            applyFont(grpDir, g_inst.boldFont);
+
+            HWND edDir = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", g_inst.opts.installDir.c_str(),
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                         S(28, d), S(200, d), S(340, d), S(24, d), hwnd,
+                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_INSTALL_DIR)),
+                                         inst, nullptr);
+            applyFont(edDir, g_inst.uiFont);
+
+            HWND btnBrowse = CreateWindowExW(0, L"BUTTON", L"Browse...",
+                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                             S(376, d), S(199, d), S(84, d), S(26, d), hwnd,
+                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_BROWSE)),
+                                             inst, nullptr);
+            applyFont(btnBrowse, g_inst.uiFont);
+
+            HWND grpOpts = CreateWindowExW(0, L"BUTTON", L"Installation Options",
+                                           WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                           S(16, d), S(246, d), S(456, d), S(116, d), hwnd,
+                                           nullptr, inst, nullptr);
+            applyFont(grpOpts, g_inst.boldFont);
+
+            auto addChk = [&](LPCWSTR txt, int id, int y, bool checked, bool enabled = true) {
+                HWND h = CreateWindowExW(0, L"BUTTON", txt,
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                         S(28, d), S(y, d), S(432, d), S(22, d), hwnd,
+                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
+                applyFont(h, g_inst.uiFont);
+                SendMessageW(h, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+                EnableWindow(h, enabled);
+                return h;
+            };
+
+            addChk(L"Start automatically for all users at Windows logon", IDC_CHK_STARTUP, 268,
+                   g_inst.opts.addStartup);
+            addChk(L"Create Start Menu shortcuts (All Users)", IDC_CHK_SHORTCUT, 291,
+                   g_inst.opts.addShortcut);
+
+            if (g_inst.csc.enabled) {
+                addChk(L"Windows Offline Files (CSC) is already enabled", IDC_CHK_ENABLE_CSC, 314,
+                       true, false);
+            } else {
+                addChk(L"Enable Windows Offline Files (CSC) automatically if disabled",
+                       IDC_CHK_ENABLE_CSC, 314, g_inst.opts.enableCscIfDisabled,
+                       g_inst.csc.apiAvailable);
+            }
+
+            addChk(L"Launch SyncCrest when setup finishes", IDC_CHK_LAUNCH,
+                   337, g_inst.opts.launchAfter);
+
+            HWND lblProg = CreateWindowExW(0, L"STATIC", L"Ready to install.",
+                                           WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+                                           S(18, d), S(372, d), S(452, d), S(18, d), hwnd,
+                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LBL_PROGRESS)),
+                                           inst, nullptr);
+            applyFont(lblProg, g_inst.uiFont);
+
+            HWND prog = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
+                                        WS_CHILD | WS_VISIBLE,
+                                        S(16, d), S(393, d), S(456, d), S(16, d), hwnd,
+                                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROGRESS)),
+                                        inst, nullptr);
+            SendMessageW(prog, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+
+            HWND btnInstall = CreateWindowExW(0, L"BUTTON", L"Install",
+                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                              S(284, d), S(422, d), S(90, d), S(28, d), hwnd,
+                                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_INSTALL)),
+                                              inst, nullptr);
+            applyFont(btnInstall, g_inst.uiFont);
+
+            HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
+                                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                             S(382, d), S(422, d), S(90, d), S(28, d), hwnd,
+                                             reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CANCEL)),
+                                             inst, nullptr);
+            applyFont(btnCancel, g_inst.uiFont);
+            SetFocus(btnInstall);
+            return 0;
+        }
+
+        case DM_GETDEFID:
+            return MAKELRESULT(IDC_BTN_INSTALL, DC_HASDEFID);
+
+        case WM_COMMAND: {
+            int id = LOWORD(wParam);
+            if (id == IDC_BTN_BROWSE) {
+                BrowseForInstallDir(hwnd);
+                return 0;
+            }
+            if (id == IDC_BTN_CANCEL || id == IDCANCEL) {
+                if (!g_inst.installing) {
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_INSTALL && !g_inst.installing) {
+                wchar_t dirBuf[MAX_PATH * 2]{};
+                GetDlgItemTextW(hwnd, IDC_ED_INSTALL_DIR, dirBuf, ARRAYSIZE(dirBuf));
+                g_inst.opts.installDir = dirBuf;
+                g_inst.opts.addStartup = (IsDlgButtonChecked(hwnd, IDC_CHK_STARTUP) == BST_CHECKED);
+                g_inst.opts.addShortcut = (IsDlgButtonChecked(hwnd, IDC_CHK_SHORTCUT) == BST_CHECKED);
+                g_inst.opts.enableCscIfDisabled =
+                    !g_inst.csc.enabled &&
+                    (IsDlgButtonChecked(hwnd, IDC_CHK_ENABLE_CSC) == BST_CHECKED);
+                g_inst.opts.launchAfter = (IsDlgButtonChecked(hwnd, IDC_CHK_LAUNCH) == BST_CHECKED);
+
+                g_inst.installing = true;
+                EnableWindow(GetDlgItem(hwnd, IDC_BTN_INSTALL), FALSE);
+                EnableWindow(GetDlgItem(hwnd, IDC_BTN_CANCEL), FALSE);
+                EnableWindow(GetDlgItem(hwnd, IDC_ED_INSTALL_DIR), FALSE);
+                EnableWindow(GetDlgItem(hwnd, IDC_BTN_BROWSE), FALSE);
+
+                InstallResult res = RunInstallation(g_inst.opts, hwnd);
+                g_inst.installing = false;
+
+                if (!res.success) {
+                    MessageBoxW(hwnd, res.errorMsg.c_str(), L"Installation Failed",
+                                MB_OK | MB_ICONERROR);
+                    EnableWindow(GetDlgItem(hwnd, IDC_BTN_INSTALL), TRUE);
+                    EnableWindow(GetDlgItem(hwnd, IDC_BTN_CANCEL), TRUE);
+                    EnableWindow(GetDlgItem(hwnd, IDC_ED_INSTALL_DIR), TRUE);
+                    EnableWindow(GetDlgItem(hwnd, IDC_BTN_BROWSE), TRUE);
+                    return 0;
+                }
+
+                std::wstring doneMsg =
+                    L"SyncCrest v1.0.0 was installed successfully.\n\n"
+                    L"Click the desktop or system tray sync arc to inspect pending uploads or conflicts, "
+                    L"or right-click to trigger a manual sync, pause sync, or customize settings.";
+                if (res.rebootRequired) {
+                    doneMsg +=
+                        L"\n\nNote: Windows Offline Files (CSC) requires a computer restart "
+                        L"before it becomes active.";
+                }
+                MessageBoxW(hwnd, doneMsg.c_str(), L"Setup Complete", MB_OK | MB_ICONINFORMATION);
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_DESTROY:
+            if (g_inst.uiFont) DeleteObject(g_inst.uiFont);
+            if (g_inst.boldFont) DeleteObject(g_inst.boldFont);
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+bool ParseOnOffValue(LPCWSTR val, bool &out) {
+    if (!val) return false;
+    if (_wcsicmp(val, L"ON") == 0 || _wcsicmp(val, L"1") == 0 || _wcsicmp(val, L"TRUE") == 0 ||
+        _wcsicmp(val, L"YES") == 0) {
+        out = true;
+        return true;
+    }
+    if (_wcsicmp(val, L"OFF") == 0 || _wcsicmp(val, L"0") == 0 || _wcsicmp(val, L"FALSE") == 0 ||
+        _wcsicmp(val, L"NO") == 0) {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+void ParseInstallerArgs(InstallOptions &opts) {
+    opts.installDir = GetDefaultInstallDir();
+
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return;
+
+    for (int i = 1; i < argc; ++i) {
+        LPCWSTR a = argv[i];
+        if (_wcsicmp(a, L"/S") == 0 || _wcsicmp(a, L"/SILENT") == 0 ||
+            _wcsicmp(a, L"/VERYSILENT") == 0) {
+            opts.silent = true;
+        } else if (_wcsicmp(a, L"/NOSTARTUP") == 0) {
+            opts.addStartup = false;
+        } else if (_wcsicmp(a, L"/NOSHORTCUT") == 0) {
+            opts.addShortcut = false;
+        } else if (_wcsicmp(a, L"/NORUN") == 0 || _wcsicmp(a, L"/NOLAUNCH") == 0) {
+            opts.launchAfter = false;
+        } else if (_wcsicmp(a, L"/NOCSC") == 0 || _wcsicmp(a, L"/NOENABLECSC") == 0) {
+            opts.enableCscIfDisabled = false;
+        } else if (_wcsnicmp(a, L"/DIR=", 5) == 0 && a[5] != L'\0') {
+            opts.installDir = a + 5;
+        } else if (_wcsnicmp(a, L"/DISPLAY=", 9) == 0) {
+            LPCWSTR v = a + 9;
+            if (_wcsicmp(v, L"BOTH") == 0) opts.displayMode = {true, 0};
+            else if (_wcsicmp(v, L"DESKTOP") == 0) opts.displayMode = {true, 1};
+            else if (_wcsicmp(v, L"TRAY") == 0) opts.displayMode = {true, 2};
+        } else if (_wcsnicmp(a, L"/BG=", 4) == 0) {
+            LPCWSTR v = a + 4;
+            if (_wcsicmp(v, L"AUTO") == 0) opts.bgStyle = {true, 0};
+            else if (_wcsicmp(v, L"NONE") == 0) opts.bgStyle = {true, 1};
+            else if (_wcsicmp(v, L"DARK") == 0) opts.bgStyle = {true, 2};
+            else if (_wcsicmp(v, L"LIGHT") == 0) opts.bgStyle = {true, 3};
+        } else if (_wcsnicmp(a, L"/OPACITY=", 9) == 0) {
+            int val = _wtoi(a + 9);
+            opts.bgOpacity = {true, (std::max)(0, (std::min)(100, val))};
+        } else if (_wcsnicmp(a, L"/SCALE=", 7) == 0) {
+            int val = _wtoi(a + 7);
+            opts.scalePercent = {true, (std::max)(50, (std::min)(250, val))};
+        } else if (_wcsicmp(a, L"/LOCK") == 0) {
+            opts.lockPosition = {true, true};
+        } else if (_wcsicmp(a, L"/UNLOCK") == 0) {
+            opts.lockPosition = {true, false};
+        } else if (_wcsnicmp(a, L"/SHUTDOWNGUARD=", 15) == 0) {
+            bool b = true;
+            if (ParseOnOffValue(a + 15, b)) opts.shutdownGuard = {true, b};
+        } else if (_wcsnicmp(a, L"/NOTIFICATIONS=", 15) == 0) {
+            bool b = true;
+            if (ParseOnOffValue(a + 15, b)) opts.showNotifications = {true, b};
+        } else if (_wcsnicmp(a, L"/PATH=", 6) == 0) {
+            opts.monitoredPath = {true, std::wstring(a + 6)};
+        } else if (_wcsnicmp(a, L"/POLL=", 6) == 0) {
+            int val = _wtoi(a + 6);
+            opts.pollSeconds = {true, (std::max)(2, (std::min)(60, val))};
+        } else if (_wcsnicmp(a, L"/CONFLICT=", 10) == 0) {
+            LPCWSTR v = a + 10;
+            if (_wcsicmp(v, L"LOG") == 0) opts.conflictPolicy = {true, 0};
+            else if (_wcsicmp(v, L"LATEST") == 0) opts.conflictPolicy = {true, 1};
+            else if (_wcsicmp(v, L"LOCAL") == 0) opts.conflictPolicy = {true, 2};
+            else if (_wcsicmp(v, L"REMOTE") == 0) opts.conflictPolicy = {true, 3};
+        }
+    }
+    LocalFree(argv);
+}
+
+}  // namespace
+
+}  // namespace synccrest
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
+    using namespace synccrest;
+
+    HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_WIN95_CLASSES | ICC_PROGRESS_CLASS;
+    InitCommonControlsEx(&icc);
+
+    Gdiplus::GdiplusStartupInput gdiIn;
+    ULONG_PTR gdiToken = 0;
+    Gdiplus::GdiplusStartup(&gdiToken, &gdiIn, nullptr);
+
+    ParseInstallerArgs(g_inst.opts);
+    g_inst.csc = QueryOfflineFilesStatus();
+    g_inst.wmiSvc = QueryServiceStatusInfo(L"Winmgmt");
+
+    if (g_inst.opts.silent) {
+        InstallResult res = RunInstallation(g_inst.opts, nullptr);
+        if (gdiToken) Gdiplus::GdiplusShutdown(gdiToken);
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        if (!res.success) return 1;
+        return res.rebootRequired ? 3010 : 0;
+    }
+
+    WNDCLASSEXW bannerWc{};
+    bannerWc.cbSize = sizeof(bannerWc);
+    bannerWc.lpfnWndProc = BannerProc;
+    bannerWc.hInstance = hInstance;
+    bannerWc.lpszClassName = L"SyncCrest_InstallBanner";
+    RegisterClassExW(&bannerWc);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = InstallerWndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+    wc.lpszClassName = INSTALLER_WND_CLASS;
+    wc.hIcon = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    if (!RegisterClassExW(&wc)) {
+        if (gdiToken) Gdiplus::GdiplusShutdown(gdiToken);
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        return 1;
+    }
+
+    UINT dpi = GetWindowDpiSafe(nullptr);
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+
+    int cw = S(488, dpi);
+    int ch = S(464, dpi);
+    RECT rc{0, 0, cw, ch};
+    AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
+    int ww = rc.right - rc.left;
+    int wh = rc.bottom - rc.top;
+    int x = work.left + ((work.right - work.left) - ww) / 2;
+    int y = work.top + ((work.bottom - work.top) - wh) / 2;
+
+    HWND hwnd = CreateWindowExW(
+        0, INSTALLER_WND_CLASS,
+        L"SyncCrest v1.0.0 - Setup",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+        x, y, ww, wh, nullptr, nullptr, hInstance, nullptr);
+
+    if (!hwnd) {
+        if (gdiToken) Gdiplus::GdiplusShutdown(gdiToken);
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        return 1;
+    }
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (IsDialogMessageW(hwnd, &msg)) {
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (gdiToken) Gdiplus::GdiplusShutdown(gdiToken);
+    if (SUCCEEDED(comHr)) CoUninitialize();
+    return 0;
+}

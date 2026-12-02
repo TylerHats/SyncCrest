@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   revision="1.0"
+                   schemaVersion="1.0"
+                   xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="synccrest" namespace="TylerHats.Policies.SyncCrest" />
+    <using prefix="windows" namespace="Microsoft.Policies.Windows" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <categories>
+    <category name="CAT_SyncCrest" displayName="$(string.CAT_SyncCrest)" explainText="$(string.CAT_SyncCrest_Help)" />
+  </categories>
+  <policies>
+    <policy name="POL_DisplayMode"
+            class="Both"
+            displayName="$(string.POL_DisplayMode)"
+            explainText="$(string.POL_DisplayMode_Help)"
+            presentation="$(presentation.POL_DisplayMode)"
+            key="Software\Policies\SyncCrest">
+      <parentCategory ref="CAT_SyncCrest" />
+      <supportedOn ref="windows:SUPPORTED_WindowsVista" />
+      <elements>
+        <enum id="ELEM_DisplayMode" valueName="DisplayMode" required="true">
+          <item displayName="$(string.DisplayBoth)">
+            <value><decimal value="0" /></value>
+          </item>
+          <item displayName="$(string.DisplayDesktop)">
+            <value><decimal value="1" /></value>
+          </item>
+          <item displayName="$(string.DisplayTray)">
+            <value><decimal value="2" /></value>
+          </item>
+        </enum>
+      </elements>
+    </policy>
+
+    <policy name="POL_BgStyle"
+            class="Both"
+            displayName="$(string.POL_BgStyle)"
+            explainText="$(string.POL_BgStyle_Help)"
+            presentation="$(presentation.POL_BgStyle)"
+            key="Software\Policies\SyncCrest">
+      <parentCategory ref="CAT_SyncCrest" />
+      <supportedOn ref="windows:SUPPORTED_WindowsVista" />
+      <elements>
+        <enum id="ELEM_BgStyle" valueName="BgStyle" required="true">
+          <item displayName="$(string.BgAuto)">
+            <value><decimal value="0" /></value>
+          </item>
+          <item displayName="$(string.BgNone)">
+            <value><decimal value="1" /></value>
+          </item>
+          <item displayName="$(string.BgDark)">
+            <value><decimal value="2" /></value>
+          </item>
+          <item displayName="$(string.BgLight)">
+            <value><decimal value="3" /></value>
+          </item>
+        </enum>
+      </elements>
+    </policy>
+
+    <policy name="POL_VisualMetrics"
+            class="Both"
+            displayName="$(string.POL_VisualMetrics)"
+            explainText="$(string.POL_VisualMetrics_Help)"
+            presentation="$(presentation.POL_VisualMetrics)"
+            key="Software\Policies\SyncCrest">
+      <parentCategory ref="CAT_SyncCrest" />
+      <supportedOn ref="windows:SUPPORTED_WindowsVista" />
+      <elements>
+        <decimal id="ELEM_BgOpacity" valueName="BgOpacity" minValue="0" maxValue="100" />
+        <decimal id="ELEM_CornerRadius" valueName="CornerRadius" minValue="0" maxValue="32" />
+        <decimal id="ELEM_ScalePercent" valueName="ScalePercent" minValue="50" maxValue="250" />
+        <decimal id="ELEM_ArcThickness" valueName="ArcThickness" minValue="6" maxValue="18" />
+      </elements>
+    </policy>
+
+    <policy name="POL_LockPosition"
+            class="Both"
+            displayName="$(string.POL_LockPosition)"
+            explainText="$(string.POL_LockPosition_Help)"
+            key="Software\Policies\SyncCrest"
+            valueName="LockPosition">
+      <parentCategory ref="CAT_SyncCrest" />
+      <supportedOn ref="windows:SUPPORTED_WindowsVista" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="POL_MonitoredPath"
+            class="Both"
+            displayName="$(string.POL_MonitoredPath)"
+            explainText="$(string.POL_MonitoredPath_Help)"
+            presentation="$(presentation.POL_MonitoredPath)"
+            key="Software\Policies\SyncCrest">
+      <parentCategory ref="CAT_SyncCrest" />
+      <supportedOn ref="windows:SUPPORTED_WindowsVista" />
+      <elements>
+        <text id="ELEM_MonitoredPath" valueName="MonitoredPath" required="false" maxLength="260" />
+      </elements>
+    </policy>
+
+    <policy name="POL_PollSeconds"
+            class="Both"
+            displayName="$(string.POL_PollSeconds)"
+            explainText="$(string.POL_PollSeconds_Help)"
+            presentation="$(presentation.POL_PollSeconds)"
+            key="Software\Policies\SyncCrest">
+      <parentCategory ref="CAT_SyncCrest" />
+      <supportedOn ref="windows:SUPPORTED_WindowsVista" />
+      <elements>
+        <decimal id="ELEM_PollSeconds" valueName="PollSeconds" minValue="2" maxValue="60" />
+      </elements>
+    </policy>
+
+    <policy name="POL_SyncBehavior"
+            class="Both"
+            displayName="$(string.POL_SyncBehavior)"
+            explainText="$(string.POL_SyncBehavior_Help)"
+            presentation="$(presentation.POL_SyncBehavior)"
+            key="Software\Policies\SyncCrest">
+      <parentCategory ref="CAT_SyncCrest" />
+      <supportedOn ref="windows:SUPPORTED_WindowsVista" />
+      <elements>
+        <boolean id="ELEM_SyncOnStartup" valueName="SyncOnStartup">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+        <boolean id="ELEM_SyncOnReconnect" valueName="SyncOnReconnect">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+        <boolean id="ELEM_ShutdownGuard" valueName="ShutdownGuard">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+        <boolean id="ELEM_ShowNotifications" valueName="ShowNotifications">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+      </elements>
+    </policy>
+
+    <policy name="POL_ConflictPolicy"
+            class="Both"
+            displayName="$(string.POL_ConflictPolicy)"
+            explainText="$(string.POL_ConflictPolicy_Help)"
+            presentation="$(presentation.POL_ConflictPolicy)"
+            key="Software\Policies\SyncCrest">
+      <parentCategory ref="CAT_SyncCrest" />
+      <supportedOn ref="windows:SUPPORTED_WindowsVista" />
+      <elements>
+        <enum id="ELEM_ConflictPolicy" valueName="ConflictPolicy" required="true">
+          <item displayName="$(string.ConflictLog)">
+            <value><decimal value="0" /></value>
+          </item>
+          <item displayName="$(string.ConflictKeepLatest)">
+            <value><decimal value="1" /></value>
+          </item>
+          <item displayName="$(string.ConflictKeepLocal)">
+            <value><decimal value="2" /></value>
+          </item>
+          <item displayName="$(string.ConflictKeepRemote)">
+            <value><decimal value="3" /></value>
+          </item>
+        </enum>
+      </elements>
+    </policy>
+  </policies>
+</policyDefinitions>

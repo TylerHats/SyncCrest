@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                           revision="1.0"
+                           schemaVersion="1.0"
+                           xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>SyncCrest Administrative Templates</displayName>
+  <description>Group Policy settings for SyncCrest Offline Files Sync Indicator.</description>
+  <resources>
+    <stringTable>
+      <string id="CAT_SyncCrest">SyncCrest</string>
+      <string id="CAT_SyncCrest_Help">Configure SyncCrest Offline Files indicator appearance, monitoring, sync triggers, and shutdown protection.</string>
+
+      <string id="POL_DisplayMode">Display mode</string>
+      <string id="POL_DisplayMode_Help">Controls whether SyncCrest shows the desktop widget, system tray arc icon, or both.</string>
+      <string id="DisplayBoth">Both Desktop Widget and System Tray</string>
+      <string id="DisplayDesktop">Desktop Widget Only</string>
+      <string id="DisplayTray">System Tray Icon Only</string>
+
+      <string id="POL_BgStyle">Widget background card style</string>
+      <string id="POL_BgStyle_Help">Controls the desktop card backdrop style. Follow System Theme switches automatically between Dark and Light cards based on Windows personalization settings.</string>
+      <string id="BgAuto">Follow System Theme (Auto)</string>
+      <string id="BgNone">None (Transparent Icon Only)</string>
+      <string id="BgDark">Dark Translucent Rounded Card</string>
+      <string id="BgLight">Light Translucent Rounded Card</string>
+
+      <string id="POL_VisualMetrics">Widget geometry and opacity</string>
+      <string id="POL_VisualMetrics_Help">Configures card opacity percentage (0-100), corner radius (0-32 px), widget scale (50-250%), and arc stroke thickness (6-18 px).</string>
+
+      <string id="POL_LockPosition">Lock desktop widget position</string>
+      <string id="POL_LockPosition_Help">Prevents accidental dragging of the desktop widget when enabled.</string>
+
+      <string id="POL_MonitoredPath">Monitored UNC share / folder prefix</string>
+      <string id="POL_MonitoredPath_Help">Optional UNC path prefix to monitor (supports %USERNAME%). Leave blank to auto-detect all redirected folders and pinned Offline Files shares.</string>
+
+      <string id="POL_PollSeconds">Status polling interval (seconds)</string>
+      <string id="POL_PollSeconds_Help">Base polling interval (2-60 seconds) used alongside COM IOfflineFilesEvents notifications.</string>
+
+      <string id="POL_SyncBehavior">Sync automation and Shutdown Upload Guard</string>
+      <string id="POL_SyncBehavior_Help">Enables automatic catch-up on startup/logon, automatic sync on VPN/server reconnect, Shutdown Upload Guard (blocking shutdown while offline edits await upload), and tray notifications.</string>
+
+      <string id="POL_ConflictPolicy">Sync conflict resolution policy</string>
+      <string id="POL_ConflictPolicy_Help">Determines how SyncCrest resolves file version conflicts encountered during synchronization.</string>
+      <string id="ConflictLog">Leave for Sync Center (Log)</string>
+      <string id="ConflictKeepLatest">Keep Latest Timestamp</string>
+      <string id="ConflictKeepLocal">Keep Local Copy</string>
+      <string id="ConflictKeepRemote">Keep Server Copy</string>
+    </stringTable>
+    <presentationTable>
+      <presentation id="POL_DisplayMode">
+        <dropdownList refId="ELEM_DisplayMode" defaultItem="0">Show indicator on:</dropdownList>
+      </presentation>
+      <presentation id="POL_BgStyle">
+        <dropdownList refId="ELEM_BgStyle" defaultItem="0">Background card style:</dropdownList>
+      </presentation>
+      <presentation id="POL_VisualMetrics">
+        <decimalTextBox refId="ELEM_BgOpacity" defaultValue="62">Background opacity (0-100%):</decimalTextBox>
+        <decimalTextBox refId="ELEM_CornerRadius" defaultValue="16">Corner radius (0-32 px):</decimalTextBox>
+        <decimalTextBox refId="ELEM_ScalePercent" defaultValue="100">Widget scale (50-250%):</decimalTextBox>
+        <decimalTextBox refId="ELEM_ArcThickness" defaultValue="10">Arc stroke thickness (6-18 px):</decimalTextBox>
+      </presentation>
+      <presentation id="POL_MonitoredPath">
+        <textBox refId="ELEM_MonitoredPath">
+          <label>UNC Path Filter (blank = auto-detect):</label>
+        </textBox>
+      </presentation>
+      <presentation id="POL_PollSeconds">
+        <decimalTextBox refId="ELEM_PollSeconds" defaultValue="5">Poll interval seconds (2-60):</decimalTextBox>
+      </presentation>
+      <presentation id="POL_SyncBehavior">
+        <checkBox refId="ELEM_SyncOnStartup" defaultChecked="true">Sync automatically at startup / logon</checkBox>
+        <checkBox refId="ELEM_SyncOnReconnect" defaultChecked="true">Sync automatically on VPN / server reconnect</checkBox>
+        <checkBox refId="ELEM_ShutdownGuard" defaultChecked="true">Block/warn before shutdown when uploads are pending</checkBox>
+        <checkBox refId="ELEM_ShowNotifications" defaultChecked="true">Show tray notifications</checkBox>
+      </presentation>
+      <presentation id="POL_ConflictPolicy">
+        <dropdownList refId="ELEM_ConflictPolicy" defaultItem="0">Conflict policy:</dropdownList>
+      </presentation>
+    </presentationTable>
+  </resources>
+</policyDefinitionResources>
