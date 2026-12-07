@@ -6,9 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag (e.g. v1.1.0) to submit to microsoft/winget-pkgs"
+        description: "Release tag (e.g. v1.3.0) to submit to microsoft/winget-pkgs"
         required: true
         type: string
+      dry_run:
+        description: "Validate manifest generation without opening a PR"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -34,19 +39,108 @@ jobs:
             "configured=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
 
-      - name: Run winget-releaser (release event)
-        if: steps.check_token.outputs.configured == 'true' && github.event_name == 'release'
-        uses: vedantmgoyal9/winget-releaser@v2
-        with:
-          identifier: TylerHats.SyncCrest
-          installers-regex: '^SyncCrest-Setup-.*\.exe$'
-          token: ${{ secrets.WINGET_TOKEN }}
+      - name: Setup cargo-binstall
+        if: steps.check_token.outputs.configured == 'true'
+        uses: cargo-bins/cargo-binstall@main
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
 
-      - name: Run winget-releaser (manual dispatch)
-        if: steps.check_token.outputs.configured == 'true' && github.event_name == 'workflow_dispatch'
-        uses: vedantmgoyal9/winget-releaser@v2
-        with:
-          identifier: TylerHats.SyncCrest
-          version: ${{ inputs.version }}
-          installers-regex: '^SyncCrest-Setup-.*\.exe$'
-          token: ${{ secrets.WINGET_TOKEN }}
+      - name: Install Komac
+        if: steps.check_token.outputs.configured == 'true'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: cargo-binstall komac -y
+
+      - name: Generate, patch, and submit WinGet manifest
+        if: steps.check_token.outputs.configured == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          KOMAC_FORK_OWNER: ${{ github.repository_owner }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          DRY_RUN_MODE: ${{ inputs.dry_run }}
+          REPO_FULL_NAME: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:FORCE_HYPERLINK = 0
+
+          $RawTag = if ($env:EVENT_NAME -eq 'release') { $env:RELEASE_TAG } else { $env:INPUT_VERSION }
+          $Version = $RawTag.Trim() -replace '^v', ''
+          if ([string]::IsNullOrWhiteSpace($Version)) {
+            throw "Could not resolve version from '$RawTag'."
+          }
+          $ReleaseTag = "v$Version"
+
+          Write-Host "==> Fetching release assets for $env:REPO_FULL_NAME@$ReleaseTag..."
+          $ReleaseInfo = gh api "repos/$env:REPO_FULL_NAME/releases/tags/$ReleaseTag" | ConvertFrom-Json
+          $MatchedAssets = @($ReleaseInfo.assets | Where-Object { $_.name -match '^SyncCrest-Setup-.*\.exe$' })
+          if ($MatchedAssets.Count -ne 1) {
+            throw "Expected exactly 1 SyncCrest-Setup-*.exe asset on $ReleaseTag, found $($MatchedAssets.Count)."
+          }
+          $InstallerUrl = $MatchedAssets[0].browser_download_url
+          Write-Host "Installer URL: $InstallerUrl"
+
+          $IsDryRun = ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:DRY_RUN_MODE -eq 'true')
+          if (-not $IsDryRun) {
+            Write-Host "==> Syncing fork with microsoft/winget-pkgs..."
+            komac sync-fork
+          }
+
+          if (Test-Path './winget-out') {
+            Remove-Item -Recurse -Force './winget-out'
+          }
+
+          $UpdateArgs = @(
+            'update', 'TylerHats.SyncCrest',
+            '--version', $Version,
+            '--urls', $InstallerUrl,
+            '--output', './winget-out',
+            '--exit'
+          )
+          if ($IsDryRun) {
+            $UpdateArgs += '--skip-pr-check'
+          }
+
+          Write-Host "==> Running komac $($UpdateArgs -join ' ')"
+          komac @UpdateArgs
+
+          $InstallerFile = Get-ChildItem -Path './winget-out' -Filter 'TylerHats.SyncCrest.installer.yaml' -Recurse | Select-Object -First 1
+          if (-not $InstallerFile) {
+            throw "Generated TylerHats.SyncCrest.installer.yaml was not found under ./winget-out."
+          }
+
+          $Text = [System.IO.File]::ReadAllText($InstallerFile.FullName)
+          $Text = $Text -replace "`r`n", "`n"
+          $Text = [regex]::Replace($Text, '(?m)^(\s*)InstallerType:\s*portable\s*$', '${1}InstallerType: exe')
+
+          if ($Text -notmatch '(?m)^\s*ProductCode:\s*SyncCrest\s*$') {
+            $ProductCodeReplacement = '${1}${2}' + "`n" + '${1}ProductCode: SyncCrest'
+            $Text = [regex]::Replace($Text, '(?m)^([ \t]+)(InstallerSha256:\s*\S+)', $ProductCodeReplacement, 1)
+          }
+
+          if ($Text -notmatch '(?m)^InstallerType:\s*exe$') {
+            throw "Manifest assertion failed: missing 'InstallerType: exe'."
+          }
+          if ($Text -match '(?m)^\s*InstallerType:\s*portable\b') {
+            throw "Manifest assertion failed: unexpected 'InstallerType: portable'."
+          }
+          if ($Text -notmatch '(?m)^\s+ProductCode:\s*SyncCrest$') {
+            throw "Manifest assertion failed: missing 'ProductCode: SyncCrest'."
+          }
+
+          [System.IO.File]::WriteAllText($InstallerFile.FullName, $Text, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "=== Patched $($InstallerFile.FullName) ==="
+          Write-Host $Text
+
+          $SubmitArgs = @('submit', './winget-out', '--yes')
+          if ($IsDryRun) {
+            $SubmitArgs += '--dry-run'
+          }
+
+          Write-Host "==> Running komac $($SubmitArgs -join ' ')"
+          komac @SubmitArgs

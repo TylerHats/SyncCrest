@@ -249,7 +249,7 @@ Outputs are generated into `dist/`:
 
 ## WinGet Distribution &amp; Automated Releases
 
-This repository includes [`.github/workflows/winget-release.yml`](.github/workflows/winget-release.yml), using `vedantmgoyal9/winget-releaser@v2` to open pull requests to `microsoft/winget-pkgs` for `TylerHats.SyncCrest` whenever a full non-draft release is published (or via manual **Run workflow** dispatch):
+This repository includes [`.github/workflows/winget-release.yml`](.github/workflows/winget-release.yml), using `Komac` (with enforced `InstallerType: exe` and `ProductCode: SyncCrest` checks) to open pull requests to `microsoft/winget-pkgs` for `TylerHats.SyncCrest` whenever a full non-draft release is published (or via manual **Run workflow** dispatch):
 
 1. Create a classic GitHub Personal Access Token (`public_repo` scope) and store it as repository secret **`WINGET_TOKEN`**.
 2. Publish a full GitHub Release attaching `SyncCrest-Setup-<version>.exe` (or trigger the **Publish WinGet Package** workflow manually with a release tag such as `v1.3.0`).
