@@ -6,17 +6,18 @@ namespace synccrest {
 
 constexpr wchar_t APP_NAME[] = L"SyncCrest";
 constexpr wchar_t APP_TAGLINE[] = L"Windows Offline Files Sync Indicator";
-constexpr wchar_t APP_VERSION_STR[] = L"1.2.0";
-constexpr wchar_t APP_VERSION_FULL[] = L"1.2.0.0";
+constexpr wchar_t APP_VERSION_STR[] = L"1.3.0";
+constexpr wchar_t APP_VERSION_FULL[] = L"1.3.0.0";
 constexpr int APP_VERSION_MAJOR = 1;
-constexpr int APP_VERSION_MINOR = 2;
+constexpr int APP_VERSION_MINOR = 3;
+constexpr int APP_VERSION_PATCH = 0;
 constexpr wchar_t APP_PUBLISHER[] = L"TylerHats";
 constexpr wchar_t APP_REPO_URL[] = L"https://github.com/TylerHats/SyncCrest";
 constexpr wchar_t APP_LICENSE_STR[] = L"GNU GPL v3";
 
 constexpr wchar_t APP_EXE_NAME[] = L"SyncCrest.exe";
 constexpr wchar_t UNINSTALL_EXE_NAME[] = L"Uninstall.exe";
-constexpr wchar_t INSTALLER_EXE_NAME[] = L"SyncCrest-Setup-1.2.0.exe";
+constexpr wchar_t INSTALLER_EXE_NAME[] = L"SyncCrest-Setup-1.3.0.exe";
 
 constexpr wchar_t INSTALL_SUBDIR[] = L"SyncCrest";
 constexpr wchar_t STARTMENU_SUBDIR[] = L"SyncCrest";
@@ -33,6 +34,7 @@ constexpr wchar_t REG_UNINSTALL_KEY[] =
 constexpr wchar_t APP_WND_CLASS[] = L"SyncCrest_WidgetWnd";
 constexpr wchar_t SETTINGS_WND_CLASS[] = L"SyncCrest_SettingsWnd";
 constexpr wchar_t DETAILS_WND_CLASS[] = L"SyncCrest_DetailsWnd";
+constexpr wchar_t ACTIVITY_WND_CLASS[] = L"SyncCrest_ActivityWnd";
 constexpr wchar_t INSTALLER_WND_CLASS[] = L"SyncCrest_InstallerWnd";
 constexpr wchar_t UNINSTALLER_WND_CLASS[] = L"SyncCrest_UninstallerWnd";
 
@@ -41,7 +43,6 @@ constexpr wchar_t APP_SHUTDOWN_MSG_NAME[] = L"SyncCrest_Shutdown";
 constexpr wchar_t APP_SETTINGS_MSG_NAME[] = L"SyncCrest_OpenSettings";
 
 constexpr int IDI_APP_ICON = 101;
-constexpr int IDR_APP_EXE = 201;
-constexpr int IDR_UNINSTALL_EXE = 202;
+constexpr int IDR_PAYLOAD_CAB = 201;
 
 }  // namespace synccrest

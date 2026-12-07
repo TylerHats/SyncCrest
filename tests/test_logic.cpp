@@ -313,6 +313,54 @@ static void TestRttAndSyncErrorFormatting() {
     assert(FormatSyncErrorFriendly(0x80070002u) == L"Error 0x80070002");
 }
 
+static void TestSemVerAndReleaseParsing() {
+    int maj = -1, min_ = -1, pat = -1;
+    assert(ParseSemVer(L"v1.3.0", maj, min_, pat) && maj == 1 && min_ == 3 && pat == 0);
+    assert(ParseSemVer(L"1.2.10", maj, min_, pat) && maj == 1 && min_ == 2 && pat == 10);
+    assert(ParseSemVer(L"V2.0.1-beta.1+build7", maj, min_, pat) && maj == 2 && min_ == 0 && pat == 1);
+    assert(!ParseSemVer(L"", maj, min_, pat));
+    assert(!ParseSemVer(L"v1.3", maj, min_, pat));
+    assert(!ParseSemVer(L"v1.3.0abc", maj, min_, pat));
+
+    assert(CompareSemVer(L"1.2.0", L"v1.3.0") < 0);
+    assert(CompareSemVer(L"v1.3.0", L"1.2.9") > 0);
+    assert(CompareSemVer(L"v1.3.0", L"1.3.0") == 0);
+    assert(CompareSemVer(L"invalid", L"1.3.0") == 0);
+
+    std::wstring tag, url;
+    const std::string validJson =
+        R"({"url":"https://api.github.com/...", "body":"\"tag_name\":\"v9.9.9\"", "tag_name":"v1.3.0", "html_url":"https:\/\/github.com\/TylerHats\/SyncCrest\/releases\/tag\/v1.3.0"})";
+    assert(ParseGitHubLatestReleaseJson(validJson, tag, url));
+    assert(tag == L"v1.3.0");
+    assert(url == L"https://github.com/TylerHats/SyncCrest/releases/tag/v1.3.0");
+
+    const std::string spoofedUrlJson =
+        R"({"tag_name":"v1.4.0", "html_url":"https://evil.example.com/SyncCrest/v1.4.0"})";
+    assert(ParseGitHubLatestReleaseJson(spoofedUrlJson, tag, url));
+    assert(tag == L"v1.4.0");
+    assert(url == L"https://github.com/TylerHats/SyncCrest/releases");
+
+    assert(!ParseGitHubLatestReleaseJson(R"({"html_url":"https://github.com/TylerHats/SyncCrest/releases/tag/v1.3.0"})", tag, url));
+    assert(!ParseGitHubLatestReleaseJson(R"({"tag_name":"not-a-ver"})", tag, url));
+}
+
+static void TestDurationAndActivityFormatting() {
+    assert(FormatDurationCompact(0) == L"0 ms");
+    assert(FormatDurationCompact(250) == L"250 ms");
+    assert(FormatDurationCompact(1420) == L"1.4 s");
+    assert(FormatDurationCompact(72000) == L"1m 12s");
+    assert(FormatDurationCompact(120000) == L"2m");
+
+    SyncActivityRecord okRec{L"21:45:02", L"Instant Upload", 1350, 0, false, L"3 paths"};
+    assert(FormatActivityLine(okRec) == L"[21:45:02] Instant Upload | 1.4 s | OK | 3 paths");
+
+    SyncActivityRecord cancelRec{L"21:46:10", L"Manual Sync", 400, 0x800704C7u, true, L""};
+    assert(FormatActivityLine(cancelRec) == L"[21:46:10] Manual Sync | 400 ms | Cancelled");
+
+    SyncActivityRecord errRec{L"21:47:00", L"VPN / Reconnect", 5000, 0x800704CFu, false, L"Retry"};
+    assert(FormatActivityLine(errRec) == L"[21:47:00] VPN / Reconnect | 5.0 s | Network unreachable (0x800704CF) | Retry");
+}
+
 int main() {
     TestPathHelpers();
     TestCscDisabledAndNoShares();
@@ -325,6 +373,8 @@ int main() {
     TestCollapseRedundantUncRoots();
     TestWatchFilterAndPolicyHelpers();
     TestRttAndSyncErrorFormatting();
+    TestSemVerAndReleaseParsing();
+    TestDurationAndActivityFormatting();
     std::cout << "All sync_logic unit tests passed!" << std::endl;
     return 0;
 }

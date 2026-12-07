@@ -17,11 +17,13 @@
 #include "../common/csc_helper.h"
 #include "../common/netcache_policy.h"
 #include "../common/theme_helper.h"
+#include "activity_dialog.h"
 #include "details_dialog.h"
 #include "renderer.h"
 #include "settings.h"
 #include "settings_dialog.h"
 #include "sync_monitor.h"
+#include "update_checker.h"
 
 namespace synccrest {
 
@@ -41,9 +43,12 @@ enum MenuCmds : UINT {
     IDM_SYNC_NOW = 2002,
     IDM_PAUSE_RESUME = 2003,
     IDM_DETAILS = 2004,
+    IDM_ACTIVITY_LOG = 2010,
+    IDM_COPY_DIAGNOSTICS = 2012,
     IDM_OPEN_SYNC_CENTER = 2005,
     IDM_LOCK_POS = 2006,
     IDM_SETTINGS = 2007,
+    IDM_CHECK_UPDATES = 2011,
     IDM_ABOUT = 2008,
     IDM_EXIT = 2009
 };
@@ -70,6 +75,7 @@ struct AppState {
     HWND tooltipHwnd = nullptr;
     HWND settingsHwnd = nullptr;
     HWND detailsHwnd = nullptr;
+    HWND activityHwnd = nullptr;
     HWINEVENTHOOK fgHook = nullptr;
 
     // Optional IP Helper interface-change registration handle
@@ -698,6 +704,44 @@ void StopAnimTimer() {
     g_app.animTimerActive = false;
 }
 
+std::vector<SyncActivityEntry> MakeDemoActivityEntries() {
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    auto makeEntry = [&](DWORD offsetSec, const wchar_t *trig, DWORD durMs, DWORD err, bool can,
+                         const std::wstring &detail) {
+        SyncActivityEntry e;
+        FILETIME ft{};
+        SystemTimeToFileTime(&now, &ft);
+        ULARGE_INTEGER ui{};
+        ui.LowPart = ft.dwLowDateTime;
+        ui.HighPart = ft.dwHighDateTime;
+        ui.QuadPart -= static_cast<ULONGLONG>(offsetSec) * 10000000ULL;
+        ft.dwLowDateTime = ui.LowPart;
+        ft.dwHighDateTime = ui.HighPart;
+        FileTimeToSystemTime(&ft, &e.timestamp);
+        e.trigger = trig;
+        e.durationMs = durMs;
+        e.errorCode = err;
+        e.cancelled = can;
+        e.detail = detail;
+        return e;
+    };
+    return {
+        makeEntry(480, L"Startup Catch-Up", 1840, 0, false, L"1 path"),
+        makeEntry(310, L"VPN / Reconnect", 2420, 0x800704CFu, false,
+                  FormatSyncErrorFriendly(0x800704CFu)),
+        makeEntry(180, L"Instant Upload", 620, 0, false, L"2 paths"),
+        makeEntry(45, L"Sync Center", 1150, 0, false, L"Sync Center handler"),
+    };
+}
+
+std::vector<SyncActivityEntry> CurrentActivityEntries() {
+    if (g_app.demoMode) {
+        return MakeDemoActivityEntries();
+    }
+    return g_app.monitor.GetActivityLog();
+}
+
 void ApplySnapshotToAnimationTargets(const SyncSnapshot &snap) {
     g_app.latestSnap = snap;
     g_app.targetLeftFill = snap.leftFill;
@@ -719,6 +763,9 @@ void ApplySnapshotToAnimationTargets(const SyncSnapshot &snap) {
     }
     if (g_app.detailsHwnd && IsWindow(g_app.detailsHwnd)) {
         UpdateDetailsDialogSnapshot(g_app.detailsHwnd, snap);
+    }
+    if (g_app.activityHwnd && IsWindow(g_app.activityHwnd)) {
+        UpdateActivityLogDialog(g_app.activityHwnd, CurrentActivityEntries());
     }
 
     EnsureAnimTimer();
@@ -778,6 +825,229 @@ void OpenOrFocusDetails() {
         return;
     }
     g_app.detailsHwnd = OpenDetailsDialog(g_app.hwnd, g_app.latestSnap);
+}
+
+void OpenOrFocusActivityLog() {
+    auto entries = CurrentActivityEntries();
+    if (g_app.activityHwnd && IsWindow(g_app.activityHwnd)) {
+        if (IsIconic(g_app.activityHwnd)) {
+            ShowWindow(g_app.activityHwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(g_app.activityHwnd);
+        UpdateActivityLogDialog(g_app.activityHwnd, entries);
+        return;
+    }
+    g_app.activityHwnd = OpenActivityLogDialog(g_app.hwnd, entries);
+}
+
+std::wstring BuildDiagnosticsReportText() {
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t nowBuf[32]{};
+    _snwprintf_s(nowBuf, ARRAYSIZE(nowBuf), _TRUNCATE, L"%04u-%02u-%02u %02u:%02u:%02u",
+                 now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+
+    const SyncSnapshot &snap = g_app.latestSnap;
+    CscStatus csc = g_app.demoMode ? CscStatus{true, true} : QueryOfflineFilesStatus();
+
+    const wchar_t *connStr = L"Unknown";
+    if (snap.connectMode == ConnectMode::Online) connStr = L"Online";
+    else if (snap.connectMode == ConnectMode::SlowLink) connStr = L"Slow-Link (VPN Cached)";
+    else if (snap.connectMode == ConnectMode::Offline) connStr = L"Offline";
+
+    std::wstring host = snap.detectedHosts.empty() ? L"" : snap.detectedHosts.front();
+    std::wstring rttStr;
+    if (g_app.demoMode) {
+        rttStr = L"fileserver: 42 ms (VPN / Slow-Link)";
+    } else if (host.empty()) {
+        rttStr = L"No SMB share host detected";
+    } else {
+        double rttMs = 0.0;
+        bool reached = MeasureSmbPort445Rtt(host, 500, rttMs);
+        rttStr = FormatSmbRttStatus(host, reached, rttMs);
+    }
+
+    int uploadCount = 0, downloadCount = 0, conflictItems = 0;
+    for (const auto &it : snap.pendingItems) {
+        if (it.kind == PendingItemKind::Conflict) ++conflictItems;
+        else if (it.kind == PendingItemKind::PendingDownload) ++downloadCount;
+        else ++uploadCount;
+    }
+
+    std::wstring lastSyncStr =
+        snap.hasCompletedSync ? FormatTimestampCompact(snap.lastSyncTime) : L"Pending";
+    std::wstring errStr = L"None";
+    if (snap.lastSyncError != 0) {
+        errStr = snap.lastSyncErrorText.empty() ? FormatSyncErrorFriendly(snap.lastSyncError)
+                                                : snap.lastSyncErrorText;
+    }
+
+    NetCachePolicyState pol = g_app.demoMode ? NetCachePolicyState{} : ReadNetCachePolicy();
+    const wchar_t *slowStr = L"Windows Default (~35 ms)";
+    if (pol.slowLinkMode == SLOWLINK_ALWAYS_OFFLINE) slowStr = L"Always Offline (Latency=1 ms)";
+    else if (pol.slowLinkMode == SLOWLINK_CUSTOM) slowStr = L"Custom Threshold";
+    else if (pol.slowLinkMode == SLOWLINK_DISABLED) slowStr = L"Disabled (Always Online)";
+
+    const wchar_t *conflictPolStr = L"Sync Center";
+    switch (g_app.settings.conflictPolicy) {
+        case CONFLICT_KEEP_LATEST: conflictPolStr = L"Keep Latest"; break;
+        case CONFLICT_KEEP_LOCAL: conflictPolStr = L"Keep Local"; break;
+        case CONFLICT_KEEP_REMOTE: conflictPolStr = L"Keep Remote"; break;
+        case CONFLICT_KEEP_ALL: conflictPolStr = L"Keep Both"; break;
+        default: break;
+    }
+
+    wchar_t buf[2048]{};
+    _snwprintf_s(
+        buf, ARRAYSIZE(buf), _TRUNCATE,
+        L"SyncCrest %ls Diagnostics Report\r\n"
+        L"Generated: %ls\r\n"
+        L"Windows Offline Files (CSC): %ls (%ls) | COM Events: %ls\r\n"
+        L"Status: %ls | Connection: %ls | Server Reachable: %ls\r\n"
+        L"Live SMB RTT: %ls\r\n"
+        L"Detected Shares: %ls\r\n"
+        L"UNC Filter: %ls\r\n"
+        L"Counts: Cached=%d | Uploads=%d | Downloads=%d | Sparse=%d | Conflicts=%d\r\n"
+        L"Last Sync: %ls | Last Error: %ls\r\n"
+        L"Settings: Poll=%ds | InstantUpload=%ls (%ds) | ManualViaSyncCenter=%ls | Conflict=%ls | ShutdownGuard=%ls\r\n"
+        L"Windows CSC / NetCache Policy: SlowLink=%ls (Latency=%d ms) | BgSync=%ls (%d min) | MeteredSync=%ls\r\n",
+        APP_VERSION_STR, nowBuf,
+        csc.enabled ? L"Enabled" : L"Disabled", csc.active ? L"Active" : L"Inactive",
+        snap.comEventsActive ? L"Subscribed" : L"Polling",
+        snap.statusText.c_str(), connStr, snap.serverReachable ? L"Yes" : L"No",
+        rttStr.c_str(), snap.detectedSharesText.c_str(),
+        g_app.settings.monitoredPath.empty() ? L"(Auto)" : g_app.settings.monitoredPath.c_str(),
+        snap.totalItems, (std::max)(snap.dirtyCount, uploadCount), downloadCount,
+        snap.sparseCount, (std::max)(snap.conflictCount, conflictItems),
+        lastSyncStr.c_str(), errStr.c_str(),
+        g_app.settings.pollSeconds,
+        g_app.settings.instantUploadOnEdit ? L"On" : L"Off", g_app.settings.uploadDebounceSeconds,
+        g_app.settings.useSyncCenterForManualSync ? L"On" : L"Off", conflictPolStr,
+        g_app.settings.shutdownGuard ? L"On" : L"Off",
+        slowStr, pol.slowLinkLatencyMs,
+        (pol.bgSyncMode == BGSYNC_CUSTOM) ? L"Custom" : L"Windows Default (120 min)",
+        pol.bgSyncIntervalMin, pol.allowMeteredSync ? L"Allowed" : L"Windows Default");
+
+    std::wstring out = buf;
+    auto entries = CurrentActivityEntries();
+    out += L"Recent Activity:\r\n";
+    if (entries.empty()) {
+        out += L"  (No sync events recorded yet)\r\n";
+    } else {
+        size_t startIdx = (entries.size() > 25) ? (entries.size() - 25) : 0;
+        for (size_t i = entries.size(); i > startIdx; --i) {
+            const auto &e = entries[i - 1];
+            SyncActivityRecord rec;
+            if (e.timestamp.wYear >= 1900) {
+                wchar_t tb[32]{};
+                _snwprintf_s(tb, ARRAYSIZE(tb), _TRUNCATE, L"%02u:%02u:%02u",
+                             e.timestamp.wHour, e.timestamp.wMinute, e.timestamp.wSecond);
+                rec.timeText = tb;
+            } else {
+                rec.timeText = L"--:--:--";
+            }
+            rec.trigger = e.trigger;
+            rec.durationMs = e.durationMs;
+            rec.errorCode = e.errorCode;
+            rec.cancelled = e.cancelled;
+            rec.detail = e.detail;
+            out += L"  " + FormatActivityLine(rec) + L"\r\n";
+        }
+    }
+    return out;
+}
+
+void CopyDiagnosticsToClipboard(HWND feedbackParent) {
+    HWND owner = (feedbackParent && IsWindow(feedbackParent)) ? feedbackParent : g_app.hwnd;
+    std::wstring report = BuildDiagnosticsReportText();
+
+    bool copied = false;
+    if (OpenClipboard(owner)) {
+        EmptyClipboard();
+        size_t bytes = (report.size() + 1) * sizeof(wchar_t);
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (hMem) {
+            void *dst = GlobalLock(hMem);
+            if (dst) {
+                std::memcpy(dst, report.c_str(), bytes);
+                GlobalUnlock(hMem);
+                if (SetClipboardData(CF_UNICODETEXT, hMem)) {
+                    copied = true;
+                } else {
+                    GlobalFree(hMem);
+                }
+            } else {
+                GlobalFree(hMem);
+            }
+        }
+        CloseClipboard();
+    }
+
+    if (copied) {
+        MessageBoxW(feedbackParent, L"SyncCrest diagnostics copied to the clipboard.",
+                    L"SyncCrest - Copy Diagnostics",
+                    MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    } else {
+        MessageBoxW(feedbackParent, L"Unable to access the Windows clipboard.",
+                    L"SyncCrest - Copy Diagnostics",
+                    MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    }
+}
+
+void TriggerCheckForUpdates(HWND feedbackParent) {
+    if (g_app.demoMode) {
+        MessageBoxW(feedbackParent, L"Update check is unavailable in preview mode.",
+                    L"SyncCrest - Check for Updates", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+        return;
+    }
+    if (!StartManualUpdateCheck(g_app.hwnd)) {
+        MessageBoxW(feedbackParent, L"An update check is already running.",
+                    L"SyncCrest - Check for Updates", MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    }
+}
+
+void HandleUpdateCheckDone(UpdateCheckResult *res) {
+    if (!res) return;
+    HWND parent = (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) ? g_app.settingsHwnd : nullptr;
+    if (!res->ok) {
+        std::wstring msg = L"Unable to check for updates right now.\n\n" + res->errorText +
+                           L"\n\nOpen the GitHub releases page in your browser?";
+        if (MessageBoxW(parent, msg.c_str(), L"SyncCrest - Check for Updates",
+                        MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES) {
+            std::wstring relUrl = std::wstring(APP_REPO_URL) + L"/releases";
+            ShellExecuteW(nullptr, L"open", relUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    } else if (!res->updateAvailable) {
+        wchar_t msg[512]{};
+        _snwprintf_s(
+            msg, ARRAYSIZE(msg), _TRUNCATE,
+            L"You are running the latest version of SyncCrest (v%ls).\n\n"
+            L"Latest release on GitHub: %ls",
+            res->currentVersion.c_str(), res->latestVersion.c_str());
+        MessageBoxW(parent, msg, L"SyncCrest - Check for Updates",
+                    MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    } else {
+        wchar_t msg[768]{};
+        _snwprintf_s(
+            msg, ARRAYSIZE(msg), _TRUNCATE,
+            L"A newer version of SyncCrest is available!\n\n"
+            L"Current version: v%ls\n"
+            L"Latest release: %ls\n\n"
+            L"You can upgrade via WinGet:\n"
+            L"  winget upgrade TylerHats.SyncCrest\n\n"
+            L"Open the GitHub release page in your browser?",
+            res->currentVersion.c_str(), res->latestVersion.c_str());
+        if (MessageBoxW(parent, msg, L"SyncCrest - Update Available",
+                        MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND) == IDYES) {
+            const std::wstring trusted = L"https://github.com/TylerHats/SyncCrest/";
+            if (res->releaseUrl.size() > trusted.size() &&
+                res->releaseUrl.compare(0, trusted.size(), trusted) == 0) {
+                ShellExecuteW(nullptr, L"open", res->releaseUrl.c_str(), nullptr, nullptr,
+                              SW_SHOWNORMAL);
+            }
+        }
+    }
+    delete res;
 }
 
 void TogglePauseSync() {
@@ -902,6 +1172,8 @@ void ShowContextMenu(POINT screenPt) {
                 g_app.latestSnap.paused ? L"&Resume Sync" : L"&Pause Sync");
 
     AppendMenuW(menu, MF_STRING, IDM_DETAILS, L"Pending && &Conflicts...");
+    AppendMenuW(menu, MF_STRING, IDM_ACTIVITY_LOG, L"Activity Lo&g...");
+    AppendMenuW(menu, MF_STRING, IDM_COPY_DIAGNOSTICS, L"Copy &Diagnostics");
     AppendMenuW(menu, MF_STRING, IDM_OPEN_SYNC_CENTER, L"Open Sync &Center...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -911,6 +1183,7 @@ void ShowContextMenu(POINT screenPt) {
     }
     AppendMenuW(menu, lockFlags, IDM_LOCK_POS, L"&Lock Position");
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Se&ttings...");
+    AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, L"Check for &Updates...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_ABOUT, L"&About...");
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"E&xit");
@@ -933,6 +1206,12 @@ void ShowContextMenu(POINT screenPt) {
         case IDM_DETAILS:
             OpenOrFocusDetails();
             break;
+        case IDM_ACTIVITY_LOG:
+            OpenOrFocusActivityLog();
+            break;
+        case IDM_COPY_DIAGNOSTICS:
+            CopyDiagnosticsToClipboard(nullptr);
+            break;
         case IDM_OPEN_SYNC_CENTER:
             OpenSyncCenter();
             break;
@@ -942,6 +1221,9 @@ void ShowContextMenu(POINT screenPt) {
             break;
         case IDM_SETTINGS:
             OpenOrFocusSettings();
+            break;
+        case IDM_CHECK_UPDATES:
+            TriggerCheckForUpdates(nullptr);
             break;
         case IDM_ABOUT:
             ShowAboutDialog();
@@ -1431,6 +1713,38 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             return 0;
         }
 
+        case WM_APP_DETAILS_COPY_DIAGNOSTICS: {
+            CopyDiagnosticsToClipboard(
+                (g_app.detailsHwnd && IsWindow(g_app.detailsHwnd)) ? g_app.detailsHwnd : nullptr);
+            return 0;
+        }
+
+        case WM_APP_DETAILS_OPEN_ACTIVITY_LOG: {
+            OpenOrFocusActivityLog();
+            return 0;
+        }
+
+        case WM_APP_ACTIVITY_REFRESH: {
+            UpdateActivityLogDialog(g_app.activityHwnd, CurrentActivityEntries());
+            return 0;
+        }
+
+        case WM_APP_ACTIVITY_CLOSED: {
+            g_app.activityHwnd = nullptr;
+            return 0;
+        }
+
+        case WM_APP_SETTINGS_CHECK_UPDATES: {
+            TriggerCheckForUpdates(
+                (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) ? g_app.settingsHwnd : nullptr);
+            return 0;
+        }
+
+        case WM_APP_UPDATE_CHECK_DONE: {
+            HandleUpdateCheckDone(reinterpret_cast<UpdateCheckResult *>(lParam));
+            return 0;
+        }
+
         case WM_APP_DETAILS_RESOLVE_CONFLICTS: {
             auto *req = reinterpret_cast<PendingResolveJob *>(lParam);
             if (req) {
@@ -1558,6 +1872,10 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 DestroyWindow(g_app.detailsHwnd);
                 g_app.detailsHwnd = nullptr;
             }
+            if (g_app.activityHwnd && IsWindow(g_app.activityHwnd)) {
+                DestroyWindow(g_app.activityHwnd);
+                g_app.activityHwnd = nullptr;
+            }
             g_app.monitor.Stop();
             PostQuitMessage(0);
             return 0;
@@ -1626,11 +1944,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     bool wantExit = argv && HasCmdFlag(argc, argv, L"--exit");
     bool wantSettings = argv && HasCmdFlag(argc, argv, L"--settings");
+    bool wantDetailsDemo = argv && HasCmdFlag(argc, argv, L"--details-demo");
+    bool wantActivityDemo = argv && HasCmdFlag(argc, argv, L"--activity-demo");
     bool wantStatusJson = argv && HasCmdFlag(argc, argv, L"--status-json");
     bool wantDemo = argv && HasCmdFlag(argc, argv, L"--demo");
     std::wstring demoStateArg = argv ? GetCmdFlagValue(argc, argv, L"--demo-state") : L"";
-    if (!demoStateArg.empty()) {
+    if (!demoStateArg.empty() || wantDetailsDemo || wantActivityDemo) {
         wantDemo = true;
+    }
+    if (wantDetailsDemo && demoStateArg.empty()) {
+        demoStateArg = L"conflict";
+    }
+    if (wantActivityDemo && demoStateArg.empty()) {
+        demoStateArg = L"synced";
     }
     if (argv) {
         LocalFree(argv);
@@ -1737,6 +2063,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (wantSettings) {
         OpenOrFocusSettings();
     }
+    if (wantDetailsDemo) {
+        OpenOrFocusDetails();
+    }
+    if (wantActivityDemo) {
+        OpenOrFocusActivityLog();
+    }
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -1746,6 +2078,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         }
         if (g_app.detailsHwnd && IsWindow(g_app.detailsHwnd) &&
             IsDialogMessageW(g_app.detailsHwnd, &msg)) {
+            continue;
+        }
+        if (g_app.activityHwnd && IsWindow(g_app.activityHwnd) &&
+            IsDialogMessageW(g_app.activityHwnd, &msg)) {
             continue;
         }
         TranslateMessage(&msg);

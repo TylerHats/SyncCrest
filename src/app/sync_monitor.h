@@ -37,6 +37,15 @@ struct PendingResolveJob {
     int policy = CONFLICT_LOG;
 };
 
+struct SyncActivityEntry {
+    SYSTEMTIME timestamp{};
+    std::wstring trigger;
+    DWORD durationMs = 0;
+    DWORD errorCode = 0;
+    bool cancelled = false;
+    std::wstring detail;
+};
+
 struct SyncSnapshot {
     SyncVisualState state = SyncVisualState::CatchingUp;
     float leftFill = 0.15f;
@@ -95,6 +104,7 @@ public:
     bool IsPaused() const;
     void OnSystemWakeOrNetworkChange();
     SyncSnapshot GetSnapshot() const;
+    std::vector<SyncActivityEntry> GetActivityLog() const;
 
 private:
     friend class CscEventsSink;
@@ -111,9 +121,12 @@ private:
     void RefreshSyncCenterTimeLocked();
     void OnComEventWake(bool networkOrReconnect, LPCWSTR conflictPathAdded = nullptr,
                         LPCWSTR conflictPathRemoved = nullptr, int conflictSyncState = 0);
+    void OnComSyncBegin();
     void OnComSyncEnd(HRESULT hrResult);
     void OnComSyncProgress(int completed, int total, LPCWSTR currentFile);
     void OnLocalFileTouched(LPCWSTR path);
+    void RecordActivityLocked(const std::wstring &trigger, DWORD durationMs, DWORD errorCode,
+                              bool cancelled, const std::wstring &detail);
 
     HWND notifyHwnd_ = nullptr;
     mutable CRITICAL_SECTION cs_{};
@@ -126,6 +139,9 @@ private:
     std::vector<std::wstring> watchRoots_;
     std::vector<std::wstring> pendingEditPaths_;
     std::vector<std::wstring> targetedUploadPaths_;
+    std::vector<SyncActivityEntry> activityLog_;
+    std::wstring pendingSyncTrigger_;
+    ULONGLONG externalSyncStartTick_ = 0;
 
     HANDLE stopEvent_ = nullptr;
     HANDLE pollWakeEvent_ = nullptr;

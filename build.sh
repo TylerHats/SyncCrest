@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
-APP_VERSION="1.2.0"
+APP_VERSION="1.3.0"
 SETUP_EXE="SyncCrest-Setup-${APP_VERSION}.exe"
 
 BUILD_DIR="$ROOT_DIR/build"
@@ -58,7 +58,8 @@ COMMON_LDFLAGS=(
   -Wl,--minor-os-version,1
 )
 
-echo "=== [1/7] Running host C++ logic unit tests ==="
+echo "=== [1/7] Checking version consistency & running host C++ logic unit tests ==="
+python3 scripts/check_versions.py "$APP_VERSION"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/test_logic.cpp -o "$BUILD_DIR/test_logic"
 "$BUILD_DIR/test_logic"
 
@@ -79,9 +80,11 @@ echo "=== [4/7] Building SyncCrest.exe and Uninstall.exe ==="
   src/app/renderer.cpp \
   src/app/settings_dialog.cpp \
   src/app/details_dialog.cpp \
+  src/app/activity_dialog.cpp \
+  src/app/update_checker.cpp \
   "$BUILD_DIR/app_res.o" \
   "${COMMON_LDFLAGS[@]}" \
-  -lgdiplus -lole32 -loleaut32 -lwbemuuid -luuid -lcomctl32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -liphlpapi -ldwmapi -luxtheme \
+  -lgdiplus -lole32 -loleaut32 -lwbemuuid -luuid -lcomctl32 -lcomdlg32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -liphlpapi -lwinhttp -ldwmapi -luxtheme \
   -o "$DIST_DIR/SyncCrest.exe"
 
 "$CXX" "${COMMON_CXXFLAGS[@]}" \
@@ -108,7 +111,11 @@ else
   echo "[INFO] Unsigned build (set SIGN_URL or pass --sign-url to Authenticode-sign)."
 fi
 
-echo "=== [6/7] Building self-contained ${SETUP_EXE} ==="
+echo "=== [6/7] Building self-contained ${SETUP_EXE} (MSZIP CAB payload) ==="
+python3 scripts/make_cab.py "$BUILD_DIR/payload.cab" \
+  "$DIST_DIR/SyncCrest.exe" \
+  "$DIST_DIR/Uninstall.exe"
+
 "$WINDRES" -I "$ROOT_DIR/src/installer" -I "$ROOT_DIR/src/common" \
   "-DVER_SETUP_FILENAME_STR=\\\"${SETUP_EXE}\\\"" \
   "$ROOT_DIR/src/installer/installer.rc" -O coff -o "$BUILD_DIR/installer_res.o"
@@ -117,7 +124,7 @@ echo "=== [6/7] Building self-contained ${SETUP_EXE} ==="
   src/installer/installer_main.cpp \
   "$BUILD_DIR/installer_res.o" \
   "${COMMON_LDFLAGS[@]}" \
-  -lgdiplus -lole32 -loleaut32 -luuid -lcomctl32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -ldwmapi -luxtheme \
+  -lgdiplus -lole32 -loleaut32 -luuid -lcomctl32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -ldwmapi -luxtheme -lcabinet \
   -o "$DIST_DIR/$SETUP_EXE"
 
 python3 scripts/fix_pe_checksum.py --fix "$DIST_DIR/$SETUP_EXE"

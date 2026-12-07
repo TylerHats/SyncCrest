@@ -19,6 +19,7 @@
 #include "../common/app_info.h"
 #include "../common/csc_com.h"
 #include "../common/csc_helper.h"
+#include "../common/netcache_policy.h"
 
 namespace synccrest {
 
@@ -955,6 +956,30 @@ const char *ConnectModeKey(ConnectMode mode) {
     }
 }
 
+const char *SlowLinkModeKey(int mode) {
+    switch (mode) {
+        case SLOWLINK_ALWAYS_OFFLINE: return "always_offline";
+        case SLOWLINK_CUSTOM: return "custom";
+        case SLOWLINK_DISABLED: return "disabled";
+        case SLOWLINK_DEFAULT:
+        default: return "default";
+    }
+}
+
+const char *BgSyncModeKey(int mode) {
+    return (mode == BGSYNC_CUSTOM) ? "custom" : "default";
+}
+
+std::wstring FormatTimestampIsoLocal(const SYSTEMTIME &st) {
+    if (st.wYear < 1900) {
+        return L"";
+    }
+    wchar_t buf[32]{};
+    _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE, L"%04u-%02u-%02uT%02u:%02u:%02u",
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return buf;
+}
+
 }  // namespace
 
 // COM ISyncMgrSyncResult Callback Sink for Windows Sync Center
@@ -1052,7 +1077,11 @@ public:
     HRESULT STDMETHODCALLTYPE Enabled(BOOL) override { Wake(false); return S_OK; }
     HRESULT STDMETHODCALLTYPE EncryptionChanged(BOOL, BOOL, BOOL, BOOL) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SyncBegin(const GUID *) override {
-        Wake(false);
+        if (owner_) {
+            owner_->OnComSyncBegin();
+        } else {
+            Wake(false);
+        }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SyncFileResult(const GUID *, LPCWSTR pszFile, HRESULT) override {
@@ -1380,6 +1409,9 @@ bool SyncMonitor::Start(HWND notifyHwnd, const AppSettings &initialSettings) {
     watchRoots_.clear();
     pendingEditPaths_.clear();
     targetedUploadPaths_.clear();
+    activityLog_.clear();
+    pendingSyncTrigger_ = settings_.syncOnStartup ? L"Startup Catch-Up" : L"";
+    externalSyncStartTick_ = 0;
     rateEstimator_.Reset();
     activeSyncFile_.clear();
     lastLocalEditTick_ = 0;
@@ -1511,6 +1543,9 @@ void SyncMonitor::UpdateSettings(const AppSettings &settings) {
 }
 
 void SyncMonitor::TriggerManualSync() {
+    EnterCriticalSection(&cs_);
+    pendingSyncTrigger_ = L"Manual Sync";
+    LeaveCriticalSection(&cs_);
     InterlockedExchange(&paused_, 0);
     InterlockedExchange(&manualRequested_, 1);
     InterlockedExchange(&syncRequested_, 1);
@@ -1656,25 +1691,55 @@ void SyncMonitor::RefreshSyncCenterTimeLocked() {
     }
 }
 
+void SyncMonitor::OnComSyncBegin() {
+    EnterCriticalSection(&cs_);
+    if (InterlockedCompareExchange(&syncRunning_, 0, 0) == 0 && externalSyncStartTick_ == 0) {
+        externalSyncStartTick_ = GetTickCount64();
+    }
+    LeaveCriticalSection(&cs_);
+    if (pollWakeEvent_) {
+        SetEvent(pollWakeEvent_);
+    }
+}
+
 void SyncMonitor::OnComSyncEnd(HRESULT hrResult) {
     SYSTEMTIME now{};
     GetLocalTime(&now);
+    ULONGLONG nowTick = GetTickCount64();
     bool cancelled =
         (hrResult == static_cast<HRESULT>(HRESULT_FROM_WIN32(ERROR_CANCELLED)) ||
          hrResult == E_ABORT);
+    bool externalRun = (InterlockedCompareExchange(&syncRunning_, 0, 0) == 0);
 
     EnterCriticalSection(&cs_);
+    DWORD extDuration = 0;
+    if (externalRun && externalSyncStartTick_ != 0 && nowTick >= externalSyncStartTick_) {
+        extDuration = static_cast<DWORD>(nowTick - externalSyncStartTick_);
+    }
+    externalSyncStartTick_ = 0;
+
     if (SUCCEEDED(hrResult)) {
-        lastDownloadSyncEndTick_ = GetTickCount64();
+        lastDownloadSyncEndTick_ = nowTick;
         snapshot_.hasCompletedSync = true;
         snapshot_.lastSyncTime = now;
         snapshot_.lastSyncError = 0;
         snapshot_.lastSyncErrorText.clear();
         RefreshSyncCenterTimeLocked();
+        if (externalRun) {
+            RecordActivityLocked(L"Background / External", extDuration, 0u, false,
+                                 L"Windows Offline Files sync");
+        }
     } else if (!cancelled) {
         DWORD err = static_cast<DWORD>(hrResult);
         snapshot_.lastSyncError = err;
         snapshot_.lastSyncErrorText = FormatSyncErrorFriendly(err);
+        if (externalRun) {
+            RecordActivityLocked(L"Background / External", extDuration, err, false,
+                                 snapshot_.lastSyncErrorText);
+        }
+    } else if (externalRun) {
+        RecordActivityLocked(L"Background / External", extDuration, static_cast<DWORD>(hrResult),
+                             true, L"Cancelled");
     }
     LeaveCriticalSection(&cs_);
 
@@ -1743,6 +1808,31 @@ SyncSnapshot SyncMonitor::GetSnapshot() const {
     SyncSnapshot copy = snapshot_;
     LeaveCriticalSection(&cs_);
     return copy;
+}
+
+std::vector<SyncActivityEntry> SyncMonitor::GetActivityLog() const {
+    EnterCriticalSection(&cs_);
+    std::vector<SyncActivityEntry> copy = activityLog_;
+    LeaveCriticalSection(&cs_);
+    return copy;
+}
+
+void SyncMonitor::RecordActivityLocked(const std::wstring &trigger, DWORD durationMs,
+                                       DWORD errorCode, bool cancelled,
+                                       const std::wstring &detail) {
+    SyncActivityEntry entry;
+    GetLocalTime(&entry.timestamp);
+    entry.trigger = trigger;
+    entry.durationMs = durationMs;
+    entry.errorCode = errorCode;
+    entry.cancelled = cancelled;
+    entry.detail = detail;
+    activityLog_.push_back(std::move(entry));
+    constexpr size_t kMaxActivityEntries = 100;
+    if (activityLog_.size() > kMaxActivityEntries) {
+        activityLog_.erase(activityLog_.begin(),
+                           activityLog_.begin() + (activityLog_.size() - kMaxActivityEntries));
+    }
 }
 
 void SyncMonitor::PostUpdate() {
@@ -2100,6 +2190,12 @@ void SyncMonitor::RunPollLoop() {
         if (shouldTriggerCatchUp) {
             lastAutoSyncTick_ = nowTick;
             EnterCriticalSection(&cs_);
+            if (!awaitingCatchUp || pendingSyncTrigger_.empty()) {
+                pendingSyncTrigger_ =
+                    awaitingCatchUp ? L"Startup Catch-Up" : L"VPN / Reconnect";
+            } else if (becameReachable || forceRequested) {
+                pendingSyncTrigger_ = L"VPN / Reconnect";
+            }
             pendingEditPaths_.clear();
             lastLocalEditTick_ = 0;
             uploadBackoffMs_ = 0;
@@ -2410,10 +2506,12 @@ void SyncMonitor::RunSyncLoop() {
             std::wstring filterPath;
             bool hadDirtyOrOffline = false;
             bool useSyncCenter = true;
+            std::wstring syncTriggerLabel;
 
             if (isTargetedResolve) {
                 paths = std::move(resolveReq.paths);
                 conflictPolicy = resolveReq.policy;
+                syncTriggerLabel = L"Conflict Resolve";
             } else if (isTargetedUpload) {
                 paths = std::move(uploadPaths);
                 EnterCriticalSection(&cs_);
@@ -2426,6 +2524,7 @@ void SyncMonitor::RunSyncLoop() {
                 if (paths.size() > 64) {
                     paths = CollapseRedundantUncRoots(paths);
                 }
+                syncTriggerLabel = immediateUpload ? L"Shutdown Guard" : L"Instant Upload";
             } else {
                 EnterCriticalSection(&cs_);
                 paths = snapshot_.targetPaths;
@@ -2434,8 +2533,15 @@ void SyncMonitor::RunSyncLoop() {
                 useSyncCenter = settings_.useSyncCenterForManualSync;
                 hadDirtyOrOffline =
                     (snapshot_.dirtyCount > 0 || snapshot_.connectMode == ConnectMode::Offline);
+                if (!pendingSyncTrigger_.empty()) {
+                    syncTriggerLabel = std::move(pendingSyncTrigger_);
+                    pendingSyncTrigger_.clear();
+                }
                 LeaveCriticalSection(&cs_);
 
+                if (syncTriggerLabel.empty()) {
+                    syncTriggerLabel = isManual ? L"Manual Sync" : L"Auto Catch-Up";
+                }
                 if (paths.empty() && !filterPath.empty()) {
                     paths.push_back(filterPath);
                 }
@@ -2564,6 +2670,11 @@ void SyncMonitor::RunSyncLoop() {
             SYSTEMTIME now{};
             GetLocalTime(&now);
             ULONGLONG endTick = GetTickCount64();
+            DWORD durationMs =
+                (endTick >= syncStartTick_) ? static_cast<DWORD>(endTick - syncStartTick_) : 0u;
+            if (ranViaSyncCenter) {
+                syncTriggerLabel = L"Sync Center";
+            }
 
             EnterCriticalSection(&cs_);
             if (!isTargetedResolve && !isTargetedUpload) {
@@ -2581,6 +2692,12 @@ void SyncMonitor::RunSyncLoop() {
                 snapshot_.lastSyncErrorText.clear();
                 RefreshSyncCenterTimeLocked();
                 uploadBackoffMs_ = 0;
+
+                std::wstring okDetail = ranViaSyncCenter
+                                            ? L"Sync Center handler"
+                                            : (std::to_wstring(paths.size()) +
+                                               (paths.size() == 1 ? L" path" : L" paths"));
+                RecordActivityLocked(syncTriggerLabel, durationMs, 0u, false, okDetail);
 
                 if (isTargetedResolve) {
                     if (conflictPolicy != CONFLICT_LOG) {
@@ -2620,9 +2737,13 @@ void SyncMonitor::RunSyncLoop() {
             } else if (abortedByPauseOrStop) {
                 snapshot_.lastSyncError = 0;
                 snapshot_.lastSyncErrorText.clear();
+                RecordActivityLocked(syncTriggerLabel, durationMs, err, true,
+                                     IsPaused() ? L"Paused by user" : L"Cancelled");
             } else {
                 snapshot_.lastSyncError = err;
                 snapshot_.lastSyncErrorText = FormatSyncErrorFriendly(err);
+                RecordActivityLocked(syncTriggerLabel, durationMs, err, false,
+                                     snapshot_.lastSyncErrorText);
                 if (isTargetedUpload) {
                     if (uploadBackoffMs_ == 0) {
                         uploadBackoffMs_ = 5000ULL;
@@ -2765,6 +2886,30 @@ bool QueryOneShotStatusJson(const AppSettings &settings, std::string &outJson) {
     VisualComputation vis = ComputeVisualMetrics(scan.raw, peaks);
 
     bool shutdownBlocked = settings.shutdownGuard && (scan.raw.dirtyCount > 0);
+    SYSTEMTIME scTime{};
+    std::wstring lastSyncIso;
+    if (QuerySyncCenterLastSyncTime(scTime)) {
+        lastSyncIso = FormatTimestampIsoLocal(scTime);
+    }
+
+    std::wstring smbHost;
+    if (!scan.candidateHosts.empty()) {
+        smbHost = scan.candidateHosts[0];
+    }
+    double smbRttMs = -1.0;
+    if (scan.raw.cscEnabled && scan.raw.cscActive && !smbHost.empty() && scan.raw.serverReachable) {
+        WSADATA wsaData{};
+        bool wsaStarted = (WSAStartup(MAKEWORD(2, 2), &wsaData) == 0);
+        double measured = 0.0;
+        if (MeasureSmbPort445Rtt(smbHost, 500, measured)) {
+            smbRttMs = measured;
+        }
+        if (wsaStarted) {
+            WSACleanup();
+        }
+    }
+
+    NetCachePolicyState ncPolicy = ReadNetCachePolicy();
 
     std::string j = "{";
     j += "\"app\":";
@@ -2794,6 +2939,34 @@ bool QueryOneShotStatusJson(const AppSettings &settings, std::string &outJson) {
     j += ",\"transferEtaSeconds\":-1";
     j += ",\"shutdownBlocked\":";
     j += (shutdownBlocked ? "true" : "false");
+    j += ",\"lastSyncTimeIso\":";
+    AppendJsonEscaped(j, lastSyncIso);
+    j += ",\"lastSyncError\":0";
+    j += ",\"lastSyncErrorText\":\"\"";
+    j += ",\"smbHost\":";
+    AppendJsonEscaped(j, smbHost);
+    if (smbRttMs >= 0.0) {
+        char rttBuf[32]{};
+        std::snprintf(rttBuf, sizeof(rttBuf), "%.1f", smbRttMs);
+        j += ",\"smbRttMs\":";
+        j += rttBuf;
+    } else {
+        j += ",\"smbRttMs\":-1";
+    }
+    j += ",\"instantUploadOnEdit\":";
+    j += (settings.instantUploadOnEdit ? "true" : "false");
+    j += ",\"uploadDebounceSeconds\":" + std::to_string(settings.uploadDebounceSeconds);
+    j += ",\"useSyncCenterForManualSync\":";
+    j += (settings.useSyncCenterForManualSync ? "true" : "false");
+    j += ",\"cscPolicy\":{\"slowLinkMode\":\"";
+    j += SlowLinkModeKey(ncPolicy.slowLinkMode);
+    j += "\",\"slowLinkLatencyMs\":" + std::to_string(ncPolicy.slowLinkLatencyMs);
+    j += ",\"bgSyncMode\":\"";
+    j += BgSyncModeKey(ncPolicy.bgSyncMode);
+    j += "\",\"bgSyncIntervalMin\":" + std::to_string(ncPolicy.bgSyncIntervalMin);
+    j += ",\"allowMeteredSync\":";
+    j += (ncPolicy.allowMeteredSync ? "true" : "false");
+    j += "}";
 
     j += ",\"monitoredShares\":[";
     for (size_t i = 0; i < scan.targets.size(); ++i) {

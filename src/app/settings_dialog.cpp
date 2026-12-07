@@ -84,7 +84,8 @@ enum ControlIds : int {
     IDC_BTN_DEFAULTS = 1040,
     IDC_BTN_APPLY = 1041,
     IDC_BTN_OK = 1042,
-    IDC_BTN_CANCEL = 1043
+    IDC_BTN_CANCEL = 1043,
+    IDC_BTN_CHECK_UPDATES = 1044
 };
 
 struct DialogState {
@@ -691,6 +692,7 @@ void BuildControls(HWND dlg, DialogState *st) {
 
     // ==================== FOOTER BUTTONS (y=446) ====================
     addButton(L"Defaults", IDC_BTN_DEFAULTS, 14, 446, 92, 28);
+    addButton(L"Check for Updates", IDC_BTN_CHECK_UPDATES, 114, 446, 126, 28);
     addButton(L"Apply", IDC_BTN_APPLY, 564, 446, 84, 28);
     addButton(L"OK", IDC_BTN_OK, 656, 446, 84, 28, BS_DEFPUSHBUTTON);
     addButton(L"Cancel", IDC_BTN_CANCEL, 748, 446, 84, 28);
@@ -839,6 +841,15 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (id == IDC_BTN_RESET_POS) {
                 if (st->ownerWidget && IsWindow(st->ownerWidget)) {
                     PostMessageW(st->ownerWidget, WM_APP_SETTINGS_RESET_POS, 0, 0);
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_CHECK_UPDATES) {
+                if (st->demoMode) {
+                    MessageBoxW(hwnd, L"Update check is unavailable in preview mode.",
+                                L"Check for Updates", MB_OK | MB_ICONINFORMATION);
+                } else if (st->ownerWidget && IsWindow(st->ownerWidget)) {
+                    PostMessageW(st->ownerWidget, WM_APP_SETTINGS_CHECK_UPDATES, 0, 0);
                 }
                 return 0;
             }

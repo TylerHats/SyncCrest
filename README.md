@@ -6,12 +6,27 @@
   <h3>Native Windows 10/11 Desktop &amp; System Tray Sync Arc Indicator and Shutdown Guard for Windows Offline Files (CSC)</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/SyncCrest/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/Release-v1.2.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v1.2.0" /></a>
+    <a href="https://github.com/TylerHats/SyncCrest/releases/tag/v1.3.0"><img src="https://img.shields.io/badge/Release-v1.3.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v1.3.0" /></a>
+    <img src="https://img.shields.io/badge/WinGet-TylerHats.SyncCrest-0078D4?style=flat-square&labelColor=11161F&logo=windows" alt="WinGet TylerHats.SyncCrest" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-38BDF8?style=flat-square&labelColor=11161F&logo=windows" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Native-C%2B%2B17%20%7C%20Win32%20%7C%20CSC%20COM-818CF8?style=flat-square&labelColor=11161F" alt="Native C++17 Win32 CSC COM" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-F59E0B?style=flat-square&labelColor=11161F" alt="License GPL-3.0" /></a>
   </p>
 </div>
+
+---
+
+## Install via WinGet
+
+```powershell
+winget install TylerHats.SyncCrest
+```
+
+Upgrade an existing install anytime with:
+
+```powershell
+winget upgrade TylerHats.SyncCrest
+```
 
 ---
 
@@ -70,13 +85,15 @@ When working over VPNs, Windows automatically shifts redirected folders into **S
 * **Zero-Bloat Automatic Corner &amp; Edge Anchoring**: Dragging the desktop widget automatically anchors it relative to the nearest monitor corner/edge across resolution or DPI changes, widget scaling, and transfer-tag height shifts.
 * **Auto-Proceeding Shutdown &amp; Logoff Upload Guard (Default On)**: Uses `ShutdownBlockReasonCreate` and `WM_QUERYENDSESSION` when pending local edits (`dirtyCount > 0`) exist, triggers an immediate `SC_SYNC_OUT` upload, shows live progress on the Windows shutdown screen, and automatically lifts the block and exits so Windows proceeds with shutdown as soon as uploads complete (while staying alive if you click Cancel).
 * **Instant Optimistic Pause/Resume &amp; Click-Through Controls**: Left-clicking opens **Pending &amp; Conflicted Files**; toggling **Pause Sync** / **Resume Sync** updates UI state immediately even when SMB port `445` is unreachable and aborts active COM sync via `QueryAbort`. Double-clicking opens `mobsync.exe` directly.
-* **Hardened Native Binaries**: Enforces `LOAD_LIBRARY_SEARCH_SYSTEM32` DLL search paths across all three EXEs, PIDL-based `SHOpenFolderAndSelectItems` folder reveal, environment-variable-safe uninstaller cleanup, and zero external runtime dependencies.
+* **Sync Activity Log &amp; One-Click Diagnostics**: Inspect up to 100 recent sync events (trigger, duration, result, error/details) in **Activity Log**, copy or export them to `.txt`, or click **Copy Diagnostics** to copy a complete live state + SMB RTT + `NetCache` policy snapshot to the clipboard.
+* **On-Demand Update Check**: Click **Check for Updates** in Settings or the tray/widget menu to check GitHub Releases manually over WinHTTP (zero background phoning home).
+* **Hardened Native Binaries**: Enforces `LOAD_LIBRARY_SEARCH_SYSTEM32` DLL search paths across all three EXEs, PIDL-based `SHOpenFolderAndSelectItems` folder reveal, MSZIP `.cab` payload extraction via built-in `Cabinet.dll`, environment-variable-safe uninstaller cleanup, and zero external runtime dependencies.
 
 ---
 
 ## Enterprise Deployment &amp; Silent Installation
 
-`SyncCrest-Setup-1.2.0.exe` supports unattended RMM/Intune/GPO deployment via silent CLI switches. By default, silent CLI switches configure machine-wide defaults under `HKLM\Software\SyncCrest` **without** overwriting existing per-user preferences in `HKCU\Software\SyncCrest` (pass `/USERPREFS` to write the current user key as well):
+`SyncCrest-Setup-1.3.0.exe` supports unattended RMM/Intune/GPO deployment via silent CLI switches. By default, silent CLI switches configure machine-wide defaults under `HKLM\Software\SyncCrest` **without** overwriting existing per-user preferences in `HKCU\Software\SyncCrest` (pass `/USERPREFS` to write the current user key as well):
 
 ### Silent Installer Switches
 
@@ -111,8 +128,16 @@ When working over VPNs, Windows automatically shifts redirected folders into **S
 **Example unattended enterprise install:**
 
 ```powershell
-SyncCrest-Setup-1.2.0.exe /S /DISPLAY=BOTH /BG=AUTO /SHUTDOWNGUARD=ON /NOTIFICATIONS=ON /CONFLICT=LATEST /POLL=5 /CSC-SLOWLINK=ALWAYS-OFFLINE /CSC-BGSYNC=5 /CSC-METERED=ALLOW
+SyncCrest-Setup-1.3.0.exe /S /DISPLAY=BOTH /BG=AUTO /SHUTDOWNGUARD=ON /NOTIFICATIONS=ON /CONFLICT=LATEST /POLL=5 /CSC-SLOWLINK=ALWAYS-OFFLINE /CSC-BGSYNC=5 /CSC-METERED=ALLOW
 ```
+
+### Silent Uninstaller Switches (`Uninstall.exe`)
+
+| Switch | Description |
+| :--- | :--- |
+| `/S` \| `/SILENT` \| `/VERYSILENT` | Runs silent uninstallation without GUI prompts. |
+| `/PURGE` \| `/PURGESETTINGS` | Also deletes saved `HKCU\Software\SyncCrest` and `HKLM\Software\SyncCrest` settings. |
+| `/RESETCSCPOLICY` | Resets `HKLM\SOFTWARE\Policies\Microsoft\Windows\NetCache` Slow-Link, Background Sync, and Metered policies back to Windows defaults. |
 
 ---
 
@@ -149,7 +174,7 @@ Query live Offline Files state directly from automation scripts, Intune remediat
 ```json
 {
   "app": "SyncCrest",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "state": "synced",
   "statusText": "Synced",
   "cscEnabled": true,
@@ -166,6 +191,21 @@ Query live Offline Files state directly from automation scripts, Intune remediat
   "transferBytesPerSec": 0,
   "transferEtaSeconds": -1,
   "shutdownBlocked": false,
+  "lastSyncTimeIso": "2026-12-06T21:45:10",
+  "lastSyncError": 0,
+  "lastSyncErrorText": "",
+  "smbHost": "fileserver",
+  "smbRttMs": 14.2,
+  "instantUploadOnEdit": true,
+  "uploadDebounceSeconds": 3,
+  "useSyncCenterForManualSync": true,
+  "cscPolicy": {
+    "slowLinkMode": "always_offline",
+    "slowLinkLatencyMs": 150,
+    "bgSyncMode": "custom",
+    "bgSyncIntervalMin": 5,
+    "allowMeteredSync": true
+  },
   "monitoredShares": [
     "\\\\fileserver\\RedirectedFolders\\alex"
   ],
@@ -184,6 +224,7 @@ SyncCrest builds deterministically from Linux/WSL targeting Windows x64 (`PE32+`
 * `x86_64-w64-mingw32-g++` (`mingw-w64`) and `x86_64-w64-mingw32-windres`
 * Host `g++` (to compile and run host C++ unit tests in `tests/test_logic.cpp`)
 * Python 3 with `pillow` and `pefile`
+* `cabextract` (used by `scripts/make_cab.py` &amp; `scripts/verify_payloads.py` to test/verify the MSZIP `.cab` payload)
 * *(Optional)* `osslsigncode` + an Authenticode signing endpoint if producing signed binaries
 
 ### Compile &amp; Package
@@ -201,8 +242,8 @@ SIGN_URL="https://your-signing-endpoint.example/sign" ./build.sh
 Outputs are generated into `dist/`:
 
 * `dist/SyncCrest.exe` — Main desktop &amp; tray monitor executable
-* `dist/Uninstall.exe` — Standalone GUI/silent uninstaller (`/S` supported)
-* `dist/SyncCrest-Setup-1.2.0.exe` — Self-contained installer embedding both payloads as `RCDATA` resources
+* `dist/Uninstall.exe` — Standalone GUI/silent uninstaller (`/S`, `/PURGE`, `/RESETCSCPOLICY`)
+* `dist/SyncCrest-Setup-1.3.0.exe` — Self-contained installer embedding a compressed MSZIP `.cab` payload extracted via `Cabinet.dll`
 
 ---
 
@@ -211,7 +252,7 @@ Outputs are generated into `dist/`:
 This repository includes [`.github/workflows/winget-release.yml`](.github/workflows/winget-release.yml), using `vedantmgoyal9/winget-releaser@v2` to open pull requests to `microsoft/winget-pkgs` for `TylerHats.SyncCrest` whenever a full non-draft release is published (or via manual **Run workflow** dispatch):
 
 1. Create a classic GitHub Personal Access Token (`public_repo` scope) and store it as repository secret **`WINGET_TOKEN`**.
-2. Publish a full GitHub Release attaching `SyncCrest-Setup-<version>.exe` (or trigger the **Publish WinGet Package** workflow manually with a release tag such as `v1.2.0`).
+2. Publish a full GitHub Release attaching `SyncCrest-Setup-<version>.exe` (or trigger the **Publish WinGet Package** workflow manually with a release tag such as `v1.3.0`).
 
 *(If `WINGET_TOKEN` is not configured, the workflow logs a notice and exits cleanly without failing the release.)*
 

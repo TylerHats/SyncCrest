@@ -15,6 +15,7 @@
 
 #include "../common/app_info.h"
 #include "../common/csc_helper.h"
+#include "../common/netcache_policy.h"
 #include "../common/theme_helper.h"
 
 namespace synccrest {
@@ -25,12 +26,14 @@ enum CtrlIds : int {
     IDC_CHK_PURGE = 3001,
     IDC_BTN_UNINSTALL = 3002,
     IDC_BTN_CANCEL = 3003,
-    IDC_LBL_STATUS = 3004
+    IDC_LBL_STATUS = 3004,
+    IDC_CHK_RESET_CSC = 3005
 };
 
 struct UninstState {
     bool silent = false;
     bool purgeSettings = false;
+    bool resetCscPolicy = false;
     bool finished = false;
     UINT dpi = 96;
     HFONT titleFont = nullptr;
@@ -148,7 +151,7 @@ void ScheduleSelfDeleteNow() {
     ScheduleSelfDelete(selfExe, installDir);
 }
 
-bool PerformUninstall(bool purgeSettings) {
+bool PerformUninstall(bool purgeSettings, bool resetCscPolicy) {
     StopRunningWidgetInstances(3500);
 
     DeleteRegistryValue(HKEY_LOCAL_MACHINE, REG_RUN_KEY, REG_RUN_VALUE, KEY_WOW64_64KEY);
@@ -161,6 +164,11 @@ bool PerformUninstall(bool purgeSettings) {
     if (purgeSettings) {
         DeleteRegistryTreeSafe(HKEY_CURRENT_USER, REG_SETTINGS_KEY, 0);
         DeleteRegistryTreeSafe(HKEY_LOCAL_MACHINE, REG_SETTINGS_KEY, KEY_WOW64_64KEY);
+    }
+
+    if (resetCscPolicy) {
+        DWORD ncErr = ERROR_SUCCESS;
+        ApplyNetCachePolicy(NetCachePolicyState{}, ncErr);
     }
 
     std::wstring selfExe = GetExePath();
@@ -210,9 +218,9 @@ LRESULT CALLBACK UninstWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 0, L"STATIC",
                 L"This will stop SyncCrest, remove the all-users startup entry, "
                 L"delete Start Menu shortcuts, and uninstall all program files.\n\n"
-                L"Windows Offline Files (CSC) settings and your synced files will NOT be modified.",
+                L"Windows Offline Files (CSC) cache and policies are preserved unless selected below.",
                 WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                S(62, d), S(48, d), S(404, d), S(72, d), hwnd,
+                S(62, d), S(46, d), S(404, d), S(84, d), hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LBL_STATUS)), inst, nullptr);
             SendMessageW(sub, WM_SETFONT, reinterpret_cast<WPARAM>(g_u.uiFont), TRUE);
 
@@ -220,24 +228,35 @@ LRESULT CALLBACK UninstWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 0, L"BUTTON",
                 L"Also delete saved widget preferences (position and visual settings)",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
-                S(62, d), S(126, d), S(404, d), S(28, d), hwnd,
+                S(62, d), S(134, d), S(404, d), S(28, d), hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_PURGE)), inst, nullptr);
             SendMessageW(chk, WM_SETFONT, reinterpret_cast<WPARAM>(g_u.uiFont), TRUE);
             if (g_u.purgeSettings) {
                 SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
             }
 
+            HWND chkResetCsc = CreateWindowExW(
+                0, L"BUTTON",
+                L"Also reset Windows Offline Files (CSC) slow-link && metered policies to defaults",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
+                S(62, d), S(168, d), S(404, d), S(32, d), hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_RESET_CSC)), inst, nullptr);
+            SendMessageW(chkResetCsc, WM_SETFONT, reinterpret_cast<WPARAM>(g_u.uiFont), TRUE);
+            if (g_u.resetCscPolicy) {
+                SendMessageW(chkResetCsc, BM_SETCHECK, BST_CHECKED, 0);
+            }
+
             HWND btnUninst = CreateWindowExW(
                 0, L"BUTTON", L"Uninstall",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                S(280, d), S(172, d), S(90, d), S(28, d), hwnd,
+                S(280, d), S(214, d), S(90, d), S(28, d), hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_UNINSTALL)), inst, nullptr);
             SendMessageW(btnUninst, WM_SETFONT, reinterpret_cast<WPARAM>(g_u.uiFont), TRUE);
 
             HWND btnCancel = CreateWindowExW(
                 0, L"BUTTON", L"Cancel",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                S(378, d), S(172, d), S(90, d), S(28, d), hwnd,
+                S(378, d), S(214, d), S(90, d), S(28, d), hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CANCEL)), inst, nullptr);
             SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(g_u.uiFont), TRUE);
             SetFocus(btnUninst);
@@ -281,13 +300,14 @@ LRESULT CALLBACK UninstWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             }
             if (id == IDC_BTN_UNINSTALL) {
                 bool purge = (IsDlgButtonChecked(hwnd, IDC_CHK_PURGE) == BST_CHECKED);
+                bool resetCsc = (IsDlgButtonChecked(hwnd, IDC_CHK_RESET_CSC) == BST_CHECKED);
                 EnableWindow(GetDlgItem(hwnd, IDC_BTN_UNINSTALL), FALSE);
                 EnableWindow(GetDlgItem(hwnd, IDC_BTN_CANCEL), FALSE);
                 SetDlgItemTextW(hwnd, IDC_LBL_STATUS,
                                 L"Stopping running SyncCrest instances and removing program files...");
                 UpdateWindow(hwnd);
 
-                PerformUninstall(purge);
+                PerformUninstall(purge, resetCsc);
                 g_u.finished = true;
 
                 MessageBoxW(hwnd,
@@ -308,7 +328,7 @@ LRESULT CALLBACK UninstWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void ParseArgs(bool &silent, bool &purge) {
+void ParseArgs(bool &silent, bool &purge, bool &resetCscPolicy) {
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return;
@@ -316,8 +336,10 @@ void ParseArgs(bool &silent, bool &purge) {
         if (_wcsicmp(argv[i], L"/S") == 0 || _wcsicmp(argv[i], L"/SILENT") == 0 ||
             _wcsicmp(argv[i], L"/VERYSILENT") == 0) {
             silent = true;
-        } else if (_wcsicmp(argv[i], L"/PURGESETTINGS") == 0) {
+        } else if (_wcsicmp(argv[i], L"/PURGE") == 0 || _wcsicmp(argv[i], L"/PURGESETTINGS") == 0) {
             purge = true;
+        } else if (_wcsicmp(argv[i], L"/RESETCSCPOLICY") == 0) {
+            resetCscPolicy = true;
         }
     }
     LocalFree(argv);
@@ -332,10 +354,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     HardenProcessDllSearchPath();
     InitDarkModeMenuSupport();
-    ParseArgs(g_u.silent, g_u.purgeSettings);
+    ParseArgs(g_u.silent, g_u.purgeSettings, g_u.resetCscPolicy);
 
     if (g_u.silent) {
-        PerformUninstall(g_u.purgeSettings);
+        PerformUninstall(g_u.purgeSettings, g_u.resetCscPolicy);
         ScheduleSelfDeleteNow();
         return 0;
     }
@@ -364,7 +386,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int cw = S(484, dpi);
-    int ch = S(218, dpi);
+    int ch = S(258, dpi);
     RECT rc{0, 0, cw, ch};
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, 0);
     int ww = rc.right - rc.left;

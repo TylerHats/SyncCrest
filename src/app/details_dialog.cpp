@@ -30,7 +30,9 @@ enum CtrlIds : int {
     IDC_LBL_FILTER = 3108,
     IDC_CB_FILTER = 3109,
     IDC_LBL_LIST_HINT = 3110,
-    IDC_BTN_RESOLVE_CONFLICT = 3111
+    IDC_BTN_RESOLVE_CONFLICT = 3111,
+    IDC_BTN_ACTIVITY_LOG = 3112,
+    IDC_BTN_COPY_DIAG = 3113
 };
 
 enum ResolveMenuCmds : UINT {
@@ -658,13 +660,22 @@ void LayoutControls(HWND dlg, DetailsState *st, int clientW, int clientH) {
 
     int filterY = margin + summaryH + S(6, d);
     int filterLblW = S(38, d);
-    int filterCbW = S(156, d);
+    int filterCbW = S(148, d);
     MoveWindow(GetDlgItem(dlg, IDC_LBL_FILTER), margin, filterY + S(3, d), filterLblW, S(20, d), TRUE);
     MoveWindow(GetDlgItem(dlg, IDC_CB_FILTER), margin + filterLblW + S(4, d), filterY,
                filterCbW, S(160, d), TRUE);
 
-    int hintX = margin + filterLblW + S(4, d) + filterCbW + S(10, d);
-    int hintW = (std::max)(80, clientW - margin - hintX);
+    int wCopyDiag = S(112, d);
+    int wActLog = S(96, d);
+    int copyX = clientW - margin - wCopyDiag;
+    int actX = copyX - btnGap - wActLog;
+    MoveWindow(GetDlgItem(dlg, IDC_BTN_ACTIVITY_LOG), actX, filterY - S(1, d), wActLog,
+               filterH + S(1, d), TRUE);
+    MoveWindow(GetDlgItem(dlg, IDC_BTN_COPY_DIAG), copyX, filterY - S(1, d), wCopyDiag,
+               filterH + S(1, d), TRUE);
+
+    int hintX = margin + filterLblW + S(4, d) + filterCbW + S(8, d);
+    int hintW = (std::max)(40, actX - S(8, d) - hintX);
     MoveWindow(GetDlgItem(dlg, IDC_LBL_LIST_HINT), hintX, filterY + S(3, d), hintW, S(20, d), TRUE);
 
     int listTop = filterY + filterH + S(8, d);
@@ -797,6 +808,8 @@ LRESULT CALLBACK DetailsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             addBtn(L"Resolve Conflict...", IDC_BTN_RESOLVE_CONFLICT);
             addBtn(L"Open Folder", IDC_BTN_OPEN_FOLDER);
             addBtn(L"Sync Center", IDC_BTN_SYNC_CENTER);
+            addBtn(L"Activity Log...", IDC_BTN_ACTIVITY_LOG);
+            addBtn(L"Copy Diagnostics", IDC_BTN_COPY_DIAG);
             HWND btnClose = addBtn(L"Close", IDC_BTN_CLOSE, BS_DEFPUSHBUTTON);
 
             RECT cr{};
@@ -851,7 +864,7 @@ LRESULT CALLBACK DetailsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case WM_GETMINMAXINFO: {
             if (st) {
                 auto *mmi = reinterpret_cast<MINMAXINFO *>(lParam);
-                mmi->ptMinTrackSize.x = S(660, st->dpi);
+                mmi->ptMinTrackSize.x = S(680, st->dpi);
                 mmi->ptMinTrackSize.y = S(340, st->dpi);
             }
             return 0;
@@ -963,6 +976,14 @@ LRESULT CALLBACK DetailsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 PostMessageW(st->ownerWidget, WM_APP_DETAILS_OPEN_SYNC_CENTER, 0, 0);
                 return 0;
             }
+            if (id == IDC_BTN_ACTIVITY_LOG && st->ownerWidget) {
+                PostMessageW(st->ownerWidget, WM_APP_DETAILS_OPEN_ACTIVITY_LOG, 0, 0);
+                return 0;
+            }
+            if (id == IDC_BTN_COPY_DIAG && st->ownerWidget) {
+                PostMessageW(st->ownerWidget, WM_APP_DETAILS_COPY_DIAGNOSTICS, 0, 0);
+                return 0;
+            }
             break;
         }
 
@@ -1021,8 +1042,8 @@ HWND OpenDetailsDialog(HWND ownerWidget, const SyncSnapshot &initialSnapshot) {
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
 
-    int cw = S(680, dpi);
-    int ch = S(400, dpi);
+    int cw = S(740, dpi);
+    int ch = S(410, dpi);
     RECT rc{0, 0, cw, ch};
     AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0);
     int ww = rc.right - rc.left;

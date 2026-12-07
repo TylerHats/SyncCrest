@@ -15,9 +15,12 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <wchar.h>
+#include <fdi.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <string>
 
 #include "../common/app_info.h"
@@ -128,51 +131,262 @@ std::wstring TrimTrailingSlash(std::wstring p) {
     return p;
 }
 
-bool ExtractResourceToFile(int resId, const std::wstring &destPath, DWORD &outSize,
-                           std::wstring &outErr) {
+struct CabExtractCtx {
+    const BYTE *cabData = nullptr;
+    DWORD cabSize = 0;
+    std::wstring destDir;
+    DWORD appBytes = 0;
+    DWORD uninstBytes = 0;
+    bool gotApp = false;
+    bool gotUninst = false;
+    std::wstring err;
+};
+
+struct FdiHandle {
+    bool isMem = false;
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    size_t pos = 0;
+    DWORD written = 0;
+    bool isApp = false;
+    bool isUninst = false;
+};
+
+CabExtractCtx *g_activeCabCtx = nullptr;
+
+FNALLOC(FdiAlloc) {
+    return HeapAlloc(GetProcessHeap(), 0, cb);
+}
+
+FNFREE(FdiFree) {
+    if (pv) {
+        HeapFree(GetProcessHeap(), 0, pv);
+    }
+}
+
+FNOPEN(FdiOpen) {
+    (void)pmode;
+    if (!g_activeCabCtx || !pszFile || (oflag & 3) != 0) {
+        return -1;
+    }
+    const char *base = strrchr(pszFile, '\\');
+    const char *baseSlash = strrchr(pszFile, '/');
+    if (baseSlash && (!base || baseSlash > base)) base = baseSlash;
+    const char *name = base ? (base + 1) : pszFile;
+    if (_stricmp(name, "payload.cab") != 0) {
+        return -1;
+    }
+    auto *h = new FdiHandle();
+    h->isMem = true;
+    return reinterpret_cast<INT_PTR>(h);
+}
+
+FNREAD(FdiRead) {
+    auto *h = reinterpret_cast<FdiHandle *>(hf);
+    if (!h || hf == -1 || !h->isMem || !g_activeCabCtx || !pv) {
+        return static_cast<UINT>(-1);
+    }
+    size_t avail = (h->pos < g_activeCabCtx->cabSize) ? (g_activeCabCtx->cabSize - h->pos) : 0;
+    size_t toCopy = (static_cast<size_t>(cb) < avail) ? static_cast<size_t>(cb) : avail;
+    if (toCopy > 0) {
+        std::memcpy(pv, g_activeCabCtx->cabData + h->pos, toCopy);
+        h->pos += toCopy;
+    }
+    return static_cast<UINT>(toCopy);
+}
+
+FNWRITE(FdiWrite) {
+    auto *h = reinterpret_cast<FdiHandle *>(hf);
+    if (!h || hf == -1 || h->isMem || h->hFile == INVALID_HANDLE_VALUE || !pv) {
+        return static_cast<UINT>(-1);
+    }
+    DWORD written = 0;
+    if (!WriteFile(h->hFile, pv, static_cast<DWORD>(cb), &written, nullptr) ||
+        written != static_cast<DWORD>(cb)) {
+        if (g_activeCabCtx && g_activeCabCtx->err.empty()) {
+            wchar_t buf[256]{};
+            _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
+                         L"Failed writing extracted payload (error %lu).", GetLastError());
+            g_activeCabCtx->err = buf;
+        }
+        return static_cast<UINT>(-1);
+    }
+    h->written += written;
+    return static_cast<UINT>(written);
+}
+
+FNCLOSE(FdiClose) {
+    auto *h = reinterpret_cast<FdiHandle *>(hf);
+    if (!h || hf == -1) {
+        return -1;
+    }
+    if (!h->isMem && h->hFile != INVALID_HANDLE_VALUE) {
+        CloseHandle(h->hFile);
+        h->hFile = INVALID_HANDLE_VALUE;
+    }
+    delete h;
+    return 0;
+}
+
+FNSEEK(FdiSeek) {
+    auto *h = reinterpret_cast<FdiHandle *>(hf);
+    if (!h || hf == -1) {
+        return -1;
+    }
+    if (h->isMem) {
+        if (!g_activeCabCtx) return -1;
+        long long target = static_cast<long long>(h->pos);
+        if (seektype == SEEK_SET) {
+            target = static_cast<long long>(dist);
+        } else if (seektype == SEEK_CUR) {
+            target = static_cast<long long>(h->pos) + static_cast<long long>(dist);
+        } else if (seektype == SEEK_END) {
+            target = static_cast<long long>(g_activeCabCtx->cabSize) + static_cast<long long>(dist);
+        } else {
+            return -1;
+        }
+        if (target < 0) target = 0;
+        if (target > static_cast<long long>(g_activeCabCtx->cabSize)) {
+            target = static_cast<long long>(g_activeCabCtx->cabSize);
+        }
+        h->pos = static_cast<size_t>(target);
+        return static_cast<__LONG32>(h->pos);
+    }
+    if (h->hFile == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    DWORD moveMethod = FILE_BEGIN;
+    if (seektype == SEEK_CUR) moveMethod = FILE_CURRENT;
+    else if (seektype == SEEK_END) moveMethod = FILE_END;
+    DWORD newPos = SetFilePointer(h->hFile, dist, nullptr, moveMethod);
+    return (newPos == INVALID_SET_FILE_POINTER && GetLastError() != NO_ERROR)
+               ? -1
+               : static_cast<__LONG32>(newPos);
+}
+
+FNFDINOTIFY(FdiNotify) {
+    auto *ctx = reinterpret_cast<CabExtractCtx *>(pfdin ? pfdin->pv : nullptr);
+    if (!ctx) {
+        return -1;
+    }
+    switch (fdint) {
+        case fdintCOPY_FILE: {
+            const char *rawName = pfdin->psz1;
+            if (!rawName || std::strchr(rawName, '\\') || std::strchr(rawName, '/') ||
+                std::strstr(rawName, "..")) {
+                ctx->err = L"Invalid path inside installation cabinet.";
+                return -1;
+            }
+            bool isApp = (_stricmp(rawName, "SyncCrest.exe") == 0);
+            bool isUninst = (_stricmp(rawName, "Uninstall.exe") == 0);
+            if (!isApp && !isUninst) {
+                ctx->err = L"Unexpected file inside installation cabinet.";
+                return -1;
+            }
+            std::wstring destPath =
+                ctx->destDir + L"\\" + (isApp ? APP_EXE_NAME : UNINSTALL_EXE_NAME);
+            HANDLE hFile = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile == INVALID_HANDLE_VALUE) {
+                wchar_t buf[512]{};
+                _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
+                             L"Failed to write file:\n%s\n(Error %lu)",
+                             destPath.c_str(), GetLastError());
+                ctx->err = buf;
+                return -1;
+            }
+            auto *h = new FdiHandle();
+            h->isMem = false;
+            h->hFile = hFile;
+            h->isApp = isApp;
+            h->isUninst = isUninst;
+            return reinterpret_cast<INT_PTR>(h);
+        }
+        case fdintCLOSE_FILE_INFO: {
+            auto *h = reinterpret_cast<FdiHandle *>(pfdin->hf);
+            if (!h || pfdin->hf == -1) {
+                return FALSE;
+            }
+            if (h->hFile != INVALID_HANDLE_VALUE) {
+                FlushFileBuffers(h->hFile);
+                CloseHandle(h->hFile);
+                h->hFile = INVALID_HANDLE_VALUE;
+            }
+            if (h->isApp) {
+                ctx->appBytes = h->written;
+                ctx->gotApp = true;
+            } else if (h->isUninst) {
+                ctx->uninstBytes = h->written;
+                ctx->gotUninst = true;
+            }
+            delete h;
+            return TRUE;
+        }
+        case fdintPARTIAL_FILE:
+        case fdintNEXT_CABINET:
+            ctx->err = L"Unexpected multi-volume installation cabinet.";
+            return -1;
+        default:
+            return 0;
+    }
+}
+
+bool ExtractCabResourceToDir(int resId, const std::wstring &destDir, DWORD &outAppBytes,
+                             DWORD &outUninstBytes, std::wstring &outErr) {
+    outAppBytes = 0;
+    outUninstBytes = 0;
     HRSRC hrsrc = FindResourceW(nullptr, MAKEINTRESOURCEW(resId), RT_RCDATA);
     if (!hrsrc) {
-        outErr = L"Embedded installation payload resource missing.";
+        outErr = L"Embedded installation payload cabinet missing.";
         return false;
     }
     DWORD size = SizeofResource(nullptr, hrsrc);
     HGLOBAL hglob = LoadResource(nullptr, hrsrc);
     if (!hglob || size == 0) {
-        outErr = L"Failed to load embedded installation payload.";
+        outErr = L"Failed to load embedded installation cabinet.";
         return false;
     }
     const void *data = LockResource(hglob);
     if (!data) {
-        outErr = L"Failed to lock embedded installation payload.";
+        outErr = L"Failed to lock embedded installation cabinet.";
         return false;
     }
 
-    HANDLE hFile = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        wchar_t buf[512]{};
-        _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
-                     L"Failed to write file:\n%s\n(Error %lu)", destPath.c_str(), GetLastError());
-        outErr = buf;
+    CabExtractCtx ctx;
+    ctx.cabData = static_cast<const BYTE *>(data);
+    ctx.cabSize = size;
+    ctx.destDir = destDir;
+
+    ERF erf{};
+    g_activeCabCtx = &ctx;
+    HFDI hfdi = FDICreate(FdiAlloc, FdiFree, FdiOpen, FdiRead, FdiWrite, FdiClose, FdiSeek,
+                          cpu80386, &erf);
+    if (!hfdi) {
+        g_activeCabCtx = nullptr;
+        outErr = L"Failed to initialize Windows Cabinet decompressor.";
         return false;
     }
 
-    DWORD written = 0;
-    BOOL ok = WriteFile(hFile, data, size, &written, nullptr);
-    DWORD writeErr = GetLastError();
-    FlushFileBuffers(hFile);
-    CloseHandle(hFile);
+    char cabName[] = "payload.cab";
+    char cabPath[] = "";
+    BOOL ok = FDICopy(hfdi, cabName, cabPath, 0, FdiNotify, nullptr, &ctx);
+    FDIDestroy(hfdi);
+    g_activeCabCtx = nullptr;
 
-    if (!ok || written != size) {
-        wchar_t buf[512]{};
-        _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
-                     L"Incomplete write to %s (wrote %lu of %lu bytes, error %lu).",
-                     destPath.c_str(), written, size, writeErr);
-        outErr = buf;
+    if (!ok || !ctx.gotApp || !ctx.gotUninst || ctx.appBytes == 0 || ctx.uninstBytes == 0) {
+        if (!ctx.err.empty()) {
+            outErr = ctx.err;
+        } else {
+            wchar_t buf[256]{};
+            _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
+                         L"Failed to extract installation files (CAB error %d/%d).",
+                         erf.erfOper, erf.erfType);
+            outErr = buf;
+        }
         return false;
     }
 
-    outSize = size;
+    outAppBytes = ctx.appBytes;
+    outUninstBytes = ctx.uninstBytes;
     return true;
 }
 
@@ -461,15 +675,12 @@ InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
         return res;
     }
 
-    SetProgressStep(progressHwnd, 58, L"Installing application files...");
+    SetProgressStep(progressHwnd, 58, L"Extracting application files...");
     std::wstring appExe = dir + L"\\" + APP_EXE_NAME;
     std::wstring uninstExe = dir + L"\\" + UNINSTALL_EXE_NAME;
     DWORD appBytes = 0;
     DWORD uninstBytes = 0;
-    if (!ExtractResourceToFile(IDR_APP_EXE, appExe, appBytes, res.errorMsg)) {
-        return res;
-    }
-    if (!ExtractResourceToFile(IDR_UNINSTALL_EXE, uninstExe, uninstBytes, res.errorMsg)) {
+    if (!ExtractCabResourceToDir(IDR_PAYLOAD_CAB, dir, appBytes, uninstBytes, res.errorMsg)) {
         return res;
     }
 

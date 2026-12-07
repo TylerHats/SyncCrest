@@ -721,4 +721,247 @@ inline std::wstring FormatSyncErrorFriendly(uint32_t err) {
     }
 }
 
+inline bool ParseSemVer(const std::wstring &tag, int &major, int &minor, int &patch) {
+    major = 0;
+    minor = 0;
+    patch = 0;
+    size_t i = 0;
+    while (i < tag.size() && std::iswspace(tag[i])) {
+        ++i;
+    }
+    if (i < tag.size() && (tag[i] == L'v' || tag[i] == L'V')) {
+        ++i;
+    }
+    size_t end = tag.size();
+    while (end > i && std::iswspace(tag[end - 1])) {
+        --end;
+    }
+    if (i >= end) {
+        return false;
+    }
+
+    int parts[3]{0, 0, 0};
+    for (int partIdx = 0; partIdx < 3; ++partIdx) {
+        if (i >= end || !std::iswdigit(tag[i])) {
+            return false;
+        }
+        long long val = 0;
+        while (i < end && std::iswdigit(tag[i])) {
+            val = val * 10 + (tag[i] - L'0');
+            if (val > 999999LL) {
+                return false;
+            }
+            ++i;
+        }
+        parts[partIdx] = static_cast<int>(val);
+        if (partIdx < 2) {
+            if (i >= end || tag[i] != L'.') {
+                return false;
+            }
+            ++i;
+        }
+    }
+
+    if (i < end && tag[i] != L'-' && tag[i] != L'+') {
+        return false;
+    }
+
+    major = parts[0];
+    minor = parts[1];
+    patch = parts[2];
+    return true;
+}
+
+inline int CompareSemVer(const std::wstring &a, const std::wstring &b) {
+    int aMaj = 0, aMin = 0, aPat = 0;
+    int bMaj = 0, bMin = 0, bPat = 0;
+    if (!ParseSemVer(a, aMaj, aMin, aPat) || !ParseSemVer(b, bMaj, bMin, bPat)) {
+        return 0;
+    }
+    if (aMaj != bMaj) return (aMaj < bMaj) ? -1 : 1;
+    if (aMin != bMin) return (aMin < bMin) ? -1 : 1;
+    if (aPat != bPat) return (aPat < bPat) ? -1 : 1;
+    return 0;
+}
+
+inline bool ExtractTopLevelJsonStringField(const std::string &json, const char *fieldName,
+                                           std::string &outVal) {
+    outVal.clear();
+    if (!fieldName || !*fieldName) {
+        return false;
+    }
+    const size_t n = json.size();
+    int depth = 0;
+    size_t i = 0;
+
+    auto skipWs = [&]() {
+        while (i < n && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) {
+            ++i;
+        }
+    };
+    auto readString = [&](std::string &out) -> bool {
+        if (i >= n || json[i] != '"') return false;
+        ++i;
+        out.clear();
+        while (i < n) {
+            char ch = json[i++];
+            if (ch == '"') {
+                return true;
+            }
+            if (ch == '\\' && i < n) {
+                char esc = json[i++];
+                switch (esc) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    default: out.push_back(esc); break;
+                }
+            } else {
+                out.push_back(ch);
+            }
+        }
+        return false;
+    };
+
+    while (i < n) {
+        skipWs();
+        if (i >= n) break;
+        char ch = json[i];
+        if (ch == '{' || ch == '[') {
+            ++depth;
+            ++i;
+        } else if (ch == '}' || ch == ']') {
+            --depth;
+            ++i;
+        } else if (ch == '"') {
+            std::string str;
+            if (!readString(str)) {
+                return false;
+            }
+            if (depth == 1) {
+                size_t saved = i;
+                skipWs();
+                if (i < n && json[i] == ':' && str == fieldName) {
+                    ++i;
+                    skipWs();
+                    if (i < n && json[i] == '"') {
+                        return readString(outVal);
+                    }
+                    return false;
+                }
+                i = saved;
+            }
+        } else {
+            ++i;
+        }
+    }
+    return false;
+}
+
+inline bool ParseGitHubLatestReleaseJson(const std::string &json, std::wstring &outTag,
+                                         std::wstring &outUrl) {
+    outTag.clear();
+    outUrl.clear();
+
+    std::string rawTag;
+    if (!ExtractTopLevelJsonStringField(json, "tag_name", rawTag) || rawTag.empty()) {
+        return false;
+    }
+    for (unsigned char ch : rawTag) {
+        if (ch >= 0x80) return false;
+        outTag.push_back(static_cast<wchar_t>(ch));
+    }
+
+    int maj = 0, min_ = 0, pat = 0;
+    if (!ParseSemVer(outTag, maj, min_, pat)) {
+        outTag.clear();
+        return false;
+    }
+
+    const std::wstring trustedPrefix = L"https://github.com/TylerHats/SyncCrest/";
+    const std::wstring fallbackUrl = L"https://github.com/TylerHats/SyncCrest/releases";
+    std::string rawUrl;
+    if (ExtractTopLevelJsonStringField(json, "html_url", rawUrl) && !rawUrl.empty()) {
+        std::wstring candUrl;
+        bool asciiOk = true;
+        for (unsigned char ch : rawUrl) {
+            if (ch < 0x21 || ch >= 0x7F) {
+                asciiOk = false;
+                break;
+            }
+            candUrl.push_back(static_cast<wchar_t>(ch));
+        }
+        if (asciiOk && candUrl.size() > trustedPrefix.size() &&
+            candUrl.compare(0, trustedPrefix.size(), trustedPrefix) == 0) {
+            outUrl = std::move(candUrl);
+            return true;
+        }
+    }
+
+    outUrl = fallbackUrl;
+    return true;
+}
+
+struct SyncActivityRecord {
+    std::wstring timeText;
+    std::wstring trigger;
+    uint64_t durationMs = 0;
+    uint32_t errorCode = 0;
+    bool cancelled = false;
+    std::wstring detail;
+};
+
+inline std::wstring FormatDurationCompact(uint64_t durationMs) {
+    wchar_t buf[48]{};
+    const size_t cap = sizeof(buf) / sizeof(buf[0]);
+    if (durationMs < 1000ULL) {
+        std::swprintf(buf, cap, L"%llu ms", static_cast<unsigned long long>(durationMs));
+        return buf;
+    }
+    if (durationMs < 60000ULL) {
+        double secs = static_cast<double>(durationMs) / 1000.0;
+        std::swprintf(buf, cap, L"%.1f s", secs);
+        return buf;
+    }
+    uint64_t totalSec = (durationMs + 500ULL) / 1000ULL;
+    uint64_t mins = totalSec / 60ULL;
+    uint64_t secs = totalSec % 60ULL;
+    if (secs == 0ULL) {
+        std::swprintf(buf, cap, L"%llum", static_cast<unsigned long long>(mins));
+    } else {
+        std::swprintf(buf, cap, L"%llum %llus", static_cast<unsigned long long>(mins),
+                      static_cast<unsigned long long>(secs));
+    }
+    return buf;
+}
+
+inline std::wstring FormatActivityOutcome(uint32_t errorCode, bool cancelled) {
+    if (cancelled) {
+        return L"Cancelled";
+    }
+    if (errorCode == 0u) {
+        return L"OK";
+    }
+    return FormatSyncErrorFriendly(errorCode);
+}
+
+inline std::wstring FormatActivityLine(const SyncActivityRecord &rec) {
+    std::wstring line;
+    if (!rec.timeText.empty()) {
+        line += L"[" + rec.timeText + L"] ";
+    }
+    line += rec.trigger.empty() ? L"Sync" : rec.trigger;
+    line += L" | " + FormatDurationCompact(rec.durationMs);
+    line += L" | " + FormatActivityOutcome(rec.errorCode, rec.cancelled);
+    if (!rec.detail.empty()) {
+        line += L" | " + rec.detail;
+    }
+    return line;
+}
+
 }  // namespace synccrest

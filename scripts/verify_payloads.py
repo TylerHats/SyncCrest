@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Verify that RCDATA payloads inside the installer PE match the signed standalone EXEs."""
+"""Verify that the MSZIP CAB RCDATA payload inside the installer PE matches the signed EXEs."""
 
 import hashlib
 import os
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 
 
 def sha256_bytes(b: bytes) -> str:
@@ -69,24 +72,51 @@ def main() -> int:
         return 2
 
     installer_exe, app_exe, uninst_exe = sys.argv[1:4]
-    rcdata = extract_pe_rcdata(installer_exe)
+    cabextract = shutil.which("cabextract")
+    if not cabextract:
+        print("[ERROR] cabextract is required to verify embedded CAB payload.", file=sys.stderr)
+        return 1
 
-    expected = {
-        201: app_exe,
-        202: uninst_exe,
-    }
-    for rid, path in expected.items():
-        if rid not in rcdata:
-            print(f"[ERROR] Missing RCDATA ID {rid} in {installer_exe}")
+    rcdata = extract_pe_rcdata(installer_exe)
+    if 201 not in rcdata:
+        print(f"[ERROR] Missing RCDATA ID 201 (payload CAB) in {installer_exe}")
+        return 1
+    if 202 in rcdata:
+        print(f"[ERROR] Unexpected raw RCDATA ID 202 present in {installer_exe}")
+        return 1
+
+    cab_bytes = rcdata[201]
+    if not cab_bytes.startswith(b"MSCF"):
+        print(f"[ERROR] RCDATA ID 201 does not start with MSCF CAB signature (got {cab_bytes[:4]!r})")
+        return 1
+
+    print(f"[OK] RCDATA 201 is MSZIP CAB ({len(cab_bytes)} bytes, header=MSCF)")
+
+    with tempfile.TemporaryDirectory(prefix="synccrest_verify_") as tmpdir:
+        cab_path = os.path.join(tmpdir, "payload.cab")
+        out_dir = os.path.join(tmpdir, "out")
+        os.makedirs(out_dir, exist_ok=True)
+        with open(cab_path, "wb") as f:
+            f.write(cab_bytes)
+
+        proc = subprocess.run([cabextract, "-q", "-d", out_dir, cab_path], capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(f"[ERROR] cabextract failed: {proc.stdout} {proc.stderr}")
             return 1
-        with open(path, "rb") as f:
-            file_bytes = f.read()
-        h_emb = sha256_bytes(rcdata[rid])
-        h_file = sha256_bytes(file_bytes)
-        if h_emb != h_file:
-            print(f"[ERROR] Payload mismatch for ID {rid} ({os.path.basename(path)})")
-            return 1
-        print(f"[OK] RCDATA {rid} ({os.path.basename(path)}, {len(file_bytes)} bytes) SHA-256={h_file}")
+
+        for expected_path in (app_exe, uninst_exe):
+            base = os.path.basename(expected_path)
+            ext_path = os.path.join(out_dir, base)
+            if not os.path.isfile(ext_path):
+                print(f"[ERROR] CAB missing expected file: {base}")
+                return 1
+            with open(expected_path, "rb") as f1, open(ext_path, "rb") as f2:
+                h_exp = sha256_bytes(f1.read())
+                h_ext = sha256_bytes(f2.read())
+            if h_exp != h_ext:
+                print(f"[ERROR] Extracted {base} SHA-256 mismatch!")
+                return 1
+            print(f"[OK] CAB entry {base} ({os.path.getsize(expected_path)} bytes) SHA-256={h_exp}")
 
     return 0
 
