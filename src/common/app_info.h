@@ -6,18 +6,18 @@ namespace synccrest {
 
 constexpr wchar_t APP_NAME[] = L"SyncCrest";
 constexpr wchar_t APP_TAGLINE[] = L"Windows Offline Files Sync Indicator";
-constexpr wchar_t APP_VERSION_STR[] = L"1.3.0";
-constexpr wchar_t APP_VERSION_FULL[] = L"1.3.0.0";
+constexpr wchar_t APP_VERSION_STR[] = L"1.3.1";
+constexpr wchar_t APP_VERSION_FULL[] = L"1.3.1.0";
 constexpr int APP_VERSION_MAJOR = 1;
 constexpr int APP_VERSION_MINOR = 3;
-constexpr int APP_VERSION_PATCH = 0;
+constexpr int APP_VERSION_PATCH = 1;
 constexpr wchar_t APP_PUBLISHER[] = L"TylerHats";
 constexpr wchar_t APP_REPO_URL[] = L"https://github.com/TylerHats/SyncCrest";
 constexpr wchar_t APP_LICENSE_STR[] = L"GNU GPL v3";
 
 constexpr wchar_t APP_EXE_NAME[] = L"SyncCrest.exe";
 constexpr wchar_t UNINSTALL_EXE_NAME[] = L"Uninstall.exe";
-constexpr wchar_t INSTALLER_EXE_NAME[] = L"SyncCrest-Setup-1.3.0.exe";
+constexpr wchar_t INSTALLER_EXE_NAME[] = L"SyncCrest-Setup-1.3.1.exe";
 
 constexpr wchar_t INSTALL_SUBDIR[] = L"SyncCrest";
 constexpr wchar_t STARTMENU_SUBDIR[] = L"SyncCrest";

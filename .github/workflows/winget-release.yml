@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag (e.g. v1.3.0) to submit to microsoft/winget-pkgs"
+        description: "Release tag (e.g. v1.3.1) to submit to microsoft/winget-pkgs"
         required: true
         type: string
       dry_run:

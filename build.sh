@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
-APP_VERSION="1.3.0"
+APP_VERSION="1.3.1"
 SETUP_EXE="SyncCrest-Setup-${APP_VERSION}.exe"
 
 BUILD_DIR="$ROOT_DIR/build"
