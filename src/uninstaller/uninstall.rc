@@ -25,6 +25,7 @@ BEGIN
             VALUE "FileDescription", "SyncCrest Uninstaller\0"
             VALUE "FileVersion", VER_FILEVERSION_STR
             VALUE "InternalName", "Uninstall\0"
+            VALUE "LegalCopyright", VER_COPYRIGHT_STR
             VALUE "OriginalFilename", "Uninstall.exe\0"
             VALUE "ProductName", VER_PRODUCTNAME_STR
             VALUE "ProductVersion", VER_PRODUCTVERSION_STR
