@@ -6,7 +6,7 @@
   <h3>Native Windows 10/11 Desktop &amp; System Tray Sync Arc Indicator and Shutdown Guard for Windows Offline Files (CSC)</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/SyncCrest/releases/tag/v1.3.1"><img src="https://img.shields.io/badge/Release-v1.3.1-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v1.3.1" /></a>
+    <a href="https://github.com/TylerHats/SyncCrest/releases/latest"><img src="https://img.shields.io/github/v/release/TylerHats/SyncCrest?style=flat-square&labelColor=11161F&label=Release&color=10B981&logo=github" alt="Latest release" /></a>
     <img src="https://img.shields.io/badge/WinGet-TylerHats.SyncCrest-0078D4?style=flat-square&labelColor=11161F&logo=windows" alt="WinGet TylerHats.SyncCrest" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-38BDF8?style=flat-square&labelColor=11161F&logo=windows" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Native-C%2B%2B17%20%7C%20Win32%20%7C%20CSC%20COM-818CF8?style=flat-square&labelColor=11161F" alt="Native C++17 Win32 CSC COM" />
