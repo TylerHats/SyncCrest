@@ -129,7 +129,7 @@ jobs:
           if ($Text -match '(?m)^\s*InstallerType:\s*portable\b') {
             throw "Manifest assertion failed: unexpected 'InstallerType: portable'."
           }
-          if ($Text -notmatch '(?m)^\s+ProductCode:\s*SyncCrest$') {
+          if ($Text -notmatch '(?m)^\s*ProductCode:\s*SyncCrest\s*$') {
             throw "Manifest assertion failed: missing 'ProductCode: SyncCrest'."
           }
 
