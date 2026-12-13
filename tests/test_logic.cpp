@@ -361,6 +361,60 @@ static void TestDurationAndActivityFormatting() {
     assert(FormatActivityLine(errRec) == L"[21:47:00] VPN / Reconnect | 5.0 s | Network unreachable (0x800704CF) | Retry");
 }
 
+static void TestCatchingUpCountsAndProgressRate() {
+    PeakTracker peaks;
+    SyncRawMetrics m{};
+    m.cscEnabled = true;
+    m.cscActive = true;
+    m.totalItems = 12;
+    m.serverReachable = true;
+    m.showCount = true;
+
+    m.sparseCount = 3;
+    auto c1 = ComputeVisualMetrics(m, peaks);
+    assert(c1.state == SyncVisualState::CatchingUp);
+    assert(c1.statusText == L"Catching up (3)");
+
+    m.sparseCount = 0;
+    m.syncRunning = true;
+    m.manualSyncRunning = true;
+    m.syncItemsTotal = 6;
+    m.syncItemsCompleted = 2;
+    auto c2 = ComputeVisualMetrics(m, peaks);
+    assert(c2.state == SyncVisualState::CatchingUp);
+    assert(c2.statusText == L"Syncing (4)");
+
+    m.showCount = false;
+    auto c3 = ComputeVisualMetrics(m, peaks);
+    assert(c3.statusText == L"Syncing...");
+
+    m.showCount = true;
+    m.manualSyncRunning = false;
+    m.syncItemsTotal = 0;
+    m.syncItemsCompleted = 0;
+    auto c4 = ComputeVisualMetrics(m, peaks);
+    assert(c4.statusText == L"Catching up...");
+
+    // Progress estimator when CSC leaves remainingBytes == 0 during pulls
+    TransferRateEstimator est;
+    auto p0 = est.UpdateWithProgress(2, 0, 0, 1000, 0, 4, 0.0);
+    assert(p0.bytesPerSec == 0.0);
+    assert(p0.etaSeconds < 0.0);
+
+    // 4 MB transferred in 1.0s, 1 of 4 items done in 1.0s -> ~4 MB/s, ~3s ETA
+    auto p1 = est.UpdateWithProgress(2, 0, 4LL * 1024 * 1024, 2000, 1, 4, 1.0);
+    assert(p1.bytesPerSec > 3.9 * 1024 * 1024 && p1.bytesPerSec < 4.1 * 1024 * 1024);
+    assert(p1.etaSeconds > 2.9 && p1.etaSeconds < 3.1);
+
+    // Hybrid remainingBytes + transferredBytesTotal
+    est.Reset();
+    auto h0 = est.UpdateWithProgress(2, 10LL * 1024 * 1024, 0, 1000, 0, 2, 0.0);
+    assert(h0.bytesPerSec == 0.0);
+    auto h1 = est.UpdateWithProgress(2, 8LL * 1024 * 1024, 2LL * 1024 * 1024, 2000, 1, 2, 1.0);
+    assert(h1.bytesPerSec > 1.9 * 1024 * 1024 && h1.bytesPerSec < 2.1 * 1024 * 1024);
+    assert(h1.etaSeconds > 3.9 && h1.etaSeconds < 4.1);
+}
+
 int main() {
     TestPathHelpers();
     TestCscDisabledAndNoShares();
@@ -369,6 +423,7 @@ int main() {
     TestByteBasedUploadAndDownloadProgress();
     TestPausedAndConflictCues();
     TestTransferRateAndDynamicEta();
+    TestCatchingUpCountsAndProgressRate();
     TestConflictSubtypesAndSafety();
     TestCollapseRedundantUncRoots();
     TestWatchFilterAndPolicyHelpers();

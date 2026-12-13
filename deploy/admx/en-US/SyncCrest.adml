@@ -64,8 +64,8 @@
         <decimalTextBox refId="ELEM_ArcThickness" defaultValue="10">Arc stroke thickness (6-18 px):</decimalTextBox>
       </presentation>
       <presentation id="POL_TransferTelemetry">
-        <checkBox refId="ELEM_ShowTransferSpeed" defaultChecked="false">Show transfer speed (MB/s) on desktop widget</checkBox>
-        <checkBox refId="ELEM_ShowTransferEta" defaultChecked="false">Show dynamic transfer ETA on desktop widget</checkBox>
+        <checkBox refId="ELEM_ShowTransferSpeed" defaultChecked="true">Show transfer speed (MB/s) on desktop widget</checkBox>
+        <checkBox refId="ELEM_ShowTransferEta" defaultChecked="true">Show dynamic transfer ETA on desktop widget</checkBox>
       </presentation>
       <presentation id="POL_MonitoredPath">
         <textBox refId="ELEM_MonitoredPath">
@@ -79,7 +79,7 @@
         <checkBox refId="ELEM_SyncOnStartup" defaultChecked="true">Sync automatically at startup / logon</checkBox>
         <checkBox refId="ELEM_SyncOnReconnect" defaultChecked="true">Sync automatically on VPN / server reconnect</checkBox>
         <checkBox refId="ELEM_InstantUploadOnEdit" defaultChecked="true">Auto-upload local edits after debounce</checkBox>
-        <decimalTextBox refId="ELEM_UploadDebounceSeconds" defaultValue="3">Upload debounce seconds (1-30):</decimalTextBox>
+        <decimalTextBox refId="ELEM_UploadDebounceSeconds" defaultValue="2">Upload debounce seconds (1-30):</decimalTextBox>
         <checkBox refId="ELEM_UseSyncCenterForManualSync" defaultChecked="true">Route Sync Now through Windows Sync Center</checkBox>
         <checkBox refId="ELEM_ShutdownGuard" defaultChecked="true">Block/warn before shutdown when uploads are pending</checkBox>
         <checkBox refId="ELEM_ShowNotifications" defaultChecked="true">Show tray notifications</checkBox>

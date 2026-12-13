@@ -65,6 +65,7 @@ struct SyncSnapshot {
 
     ConnectMode connectMode = ConnectMode::Unknown;
     bool serverReachable = false;
+    double lastSmbRttMs = -1.0;
 
     bool syncRunning = false;
     bool manualSyncRunning = false;
@@ -102,7 +103,10 @@ public:
     void ResolveConflicts(const std::vector<std::wstring> &paths, int policy);
     void SetPaused(bool paused);
     bool IsPaused() const;
-    void OnSystemWakeOrNetworkChange();
+    void OnSystemSuspend();
+    void OnSystemWake();
+    void OnSessionUnlock();
+    void OnNetworkInterfaceChanged();
     SyncSnapshot GetSnapshot() const;
     std::vector<SyncActivityEntry> GetActivityLog() const;
 
@@ -119,11 +123,14 @@ private:
     void RunWatchLoop();
     void PostUpdate();
     void RefreshSyncCenterTimeLocked();
+    void ArmDeferredSync(const wchar_t *triggerReason);
     void OnComEventWake(bool networkOrReconnect, LPCWSTR conflictPathAdded = nullptr,
                         LPCWSTR conflictPathRemoved = nullptr, int conflictSyncState = 0);
-    void OnComSyncBegin();
-    void OnComSyncEnd(HRESULT hrResult);
+    void OnComSyncBegin(bool isBackground = false);
+    void OnComSyncEnd(HRESULT hrResult, bool isBackground = false);
     void OnComSyncProgress(int completed, int total, LPCWSTR currentFile);
+    void OnComSyncBytesCompleted(int64_t deltaBytes);
+    bool ShouldAcceptEventsSinkProgress() const;
     void OnLocalFileTouched(LPCWSTR path);
     void RecordActivityLocked(const std::wstring &trigger, DWORD durationMs, DWORD errorCode,
                               bool cancelled, const std::wstring &detail);
@@ -140,8 +147,15 @@ private:
     std::vector<std::wstring> pendingEditPaths_;
     std::vector<std::wstring> targetedUploadPaths_;
     std::vector<SyncActivityEntry> activityLog_;
+    std::vector<std::wstring> cachedPinnedRoots_;
     std::wstring pendingSyncTrigger_;
+    std::wstring deferredSyncTrigger_;
+    ULONGLONG deferredSyncArmedTick_ = 0;
+    ULONGLONG lastFullDiscoveryTick_ = 0;
     ULONGLONG externalSyncStartTick_ = 0;
+    bool externalSyncIsBackground_ = false;
+    UINT64 syncStartCacheUsedBytes_ = 0;
+    int64_t syncCompletedBytes_ = 0;
 
     HANDLE stopEvent_ = nullptr;
     HANDLE pollWakeEvent_ = nullptr;
@@ -156,10 +170,14 @@ private:
     volatile LONG targetedUploadRequested_ = 0;
     volatile LONG forceImmediateUpload_ = 0;
     volatile LONG syncRunning_ = 0;
+    volatile LONG externalSyncRunning_ = 0;
+    volatile LONG syncViaSyncCenter_ = 0;
     volatile LONG manualSyncRunning_ = 0;
     volatile LONG paused_ = 0;
     volatile LONG forceCheckSync_ = 0;
     volatile LONG forceProbe_ = 1;
+    volatile LONG forceFullScan_ = 1;
+    volatile LONG watchSuspended_ = 0;
     volatile LONG comItemsCompleted_ = 0;
     volatile LONG comItemsTotal_ = 0;
     ULONGLONG syncStartTick_ = 0;

@@ -202,11 +202,6 @@ std::vector<std::wstring> DiscoverRedirectedKnownFolders() {
     return result;
 }
 
-bool ProbeSmbPort445(const std::wstring &host, DWORD timeoutMs) {
-    double unusedRttMs = 0.0;
-    return MeasureSmbPort445Rtt(host, timeoutMs, unusedRttMs);
-}
-
 bool ConnectWmiRootCimv2(IWbemLocator *&locator, IWbemServices *&services) {
     SafeRelease(services);
     if (!locator) {
@@ -549,9 +544,11 @@ struct WmiPollScanResult {
     std::vector<std::wstring> discoveredShares;
     std::vector<std::wstring> candidateHosts;
     std::vector<std::wstring> targets;
+    std::vector<std::wstring> pinnedRoots;
     std::vector<std::wstring> dirtyPaths;
     std::vector<PendingFileItem> pendingItems;
     std::wstring sharesDesc;
+    double lastSmbRttMs = -1.0;
     bool seenOffline = false;
     bool wmiQueryOk = false;
     int totalPendingFound = 0;
@@ -587,14 +584,537 @@ struct ServerProbeCache {
     bool valid = false;
     ULONGLONG tick = 0;
     bool reachable = false;
+    double lastRttMs = -1.0;
     bool forceRefresh = true;
 };
 
-WmiPollScanResult ScanOfflineFilesOnce(IWbemLocator *&locator, IWbemServices *&services,
-                                       const AppSettings &cfg, const CscStatus &csc,
+struct ComWalkContext {
+    WmiPollScanResult &out;
+    const AppSettings &cfg;
+    std::wstring filterPath;
+    const std::vector<EventConflictEntry> &eventConflicts;
+    HANDLE stopEvent = nullptr;
+    std::vector<std::wstring> &discoveredPinnedRoots;
+    std::vector<std::wstring> allHosts{};
+    std::vector<std::wstring> pinnedHosts{};
+    std::vector<std::wstring> allShares{};
+    std::vector<std::wstring> pinnedShares{};
+    bool allSeenOnline = false;
+    bool allSeenSlowLink = false;
+    bool pinnedSeenOnline = false;
+    bool pinnedSeenSlowLink = false;
+    bool pinnedSeenOffline = false;
+    int allNonServerItems = 0;
+    int pinnedOrActiveItems = 0;
+};
+
+void AddUniqueHostInsensitive(std::vector<std::wstring> &hosts, const std::wstring &host) {
+    if (host.empty()) {
+        return;
+    }
+    for (const auto &h : hosts) {
+        if (EqualsInsensitive(h, host)) {
+            return;
+        }
+    }
+    hosts.push_back(host);
+}
+
+bool IsComItemPinned(IOfflineFilesItemCompat *item) {
+    if (!item) {
+        return false;
+    }
+    IOfflineFilesPinInfoCompat *pinInfo = nullptr;
+    if (FAILED(item->QueryInterface(IID_IOfflineFilesPinInfoCompat,
+                                    reinterpret_cast<void **>(&pinInfo))) ||
+        !pinInfo) {
+        return false;
+    }
+    BOOL b = FALSE;
+    BOOL inh = FALSE;
+    bool pinned = false;
+    if (SUCCEEDED(pinInfo->IsPinned(&b)) && b) pinned = true;
+    else if (SUCCEEDED(pinInfo->IsPinnedForUser(&b, &inh)) && b) pinned = true;
+    else if (SUCCEEDED(pinInfo->IsPinnedForUserByPolicy(&b, &inh)) && b) pinned = true;
+    else if (SUCCEEDED(pinInfo->IsPinnedForComputer(&b, &inh)) && b) pinned = true;
+    else if (SUCCEEDED(pinInfo->IsPinnedForFolderRedirection(&b, &inh)) && b) pinned = true;
+    pinInfo->Release();
+    return pinned;
+}
+
+bool HasPinnedAncestorCom(IOfflineFilesItemCompat *item) {
+    if (!item) {
+        return false;
+    }
+    IOfflineFilesItemCompat *cur = item;
+    cur->AddRef();
+    for (int hop = 0; hop < 32 && cur; ++hop) {
+        if (IsComItemPinned(cur)) {
+            cur->Release();
+            return true;
+        }
+        IOfflineFilesItemCompat *parent = nullptr;
+        HRESULT hr = cur->GetParentItem(&parent);
+        cur->Release();
+        if (FAILED(hr) || !parent) {
+            cur = nullptr;
+            break;
+        }
+        cur = parent;
+    }
+    if (cur) {
+        cur->Release();
+    }
+    return false;
+}
+
+bool QueryCscUsedBytes(IOfflineFilesCacheCompat *cache, UINT64 &outUsedBytes) {
+    if (!cache) {
+        return false;
+    }
+    UINT64 volTotal = 0;
+    UINT64 limit = 0;
+    UINT64 used = 0;
+    UINT64 unpLimit = 0;
+    UINT64 unpUsed = 0;
+    if (SUCCEEDED(cache->GetDiskSpaceInformation(&volTotal, &limit, &used, &unpLimit, &unpUsed))) {
+        outUsedBytes = used;
+        return true;
+    }
+    return false;
+}
+
+std::wstring BuildSyncDetailText(const std::wstring &fallbackLabel, int completedItems,
+                                 int64_t completedBytes) {
+    std::wstring summary;
+    if (completedItems > 0) {
+        summary = std::to_wstring(completedItems) + (completedItems == 1 ? L" item" : L" items");
+        if (completedBytes > 0) {
+            summary += L" (" + FormatBytesFriendly(completedBytes) + L")";
+        }
+    } else if (completedBytes > 0) {
+        summary = FormatBytesFriendly(completedBytes);
+    }
+    if (summary.empty()) {
+        return fallbackLabel;
+    }
+    if (fallbackLabel.empty()) {
+        return summary;
+    }
+    return fallbackLabel + L" - " + summary;
+}
+
+void WalkComItem(IOfflineFilesItemCompat *item, bool parentPinned, ComWalkContext &ctx,
+                 int depth) {
+    if (!item || depth > 64) {
+        return;
+    }
+    if (ctx.stopEvent && WaitForSingleObject(ctx.stopEvent, 0) == WAIT_OBJECT_0) {
+        return;
+    }
+
+    OFFLINEFILES_ITEM_TYPE rawType = static_cast<OFFLINEFILES_ITEM_TYPE>(0);
+    if (FAILED(item->GetItemType(&rawType))) {
+        return;
+    }
+    int itemType = static_cast<int>(rawType);
+
+    LPWSTR rawPath = nullptr;
+    if (FAILED(item->GetPath(&rawPath)) || !rawPath) {
+        if (rawPath) CoTaskMemFree(rawPath);
+        return;
+    }
+    std::wstring itemPath(rawPath);
+    CoTaskMemFree(rawPath);
+
+    BOOL markedDel = FALSE;
+    if (SUCCEEDED(item->IsMarkedForDeletion(&markedDel)) && markedDel) {
+        return;
+    }
+
+    bool matchesFilter =
+        ctx.filterPath.empty() || IsUncPathUnderPrefix(itemPath, ctx.filterPath);
+    bool isAncestorOfFilter =
+        !ctx.filterPath.empty() && !matchesFilter && IsUncPathUnderPrefix(ctx.filterPath, itemPath);
+    if (!matchesFilter && !isAncestorOfFilter) {
+        return;
+    }
+
+    // For containers, prepare EnumItems upfront so broken/inaccessible containers (e.g.
+    // 0x800704F8 on a stale share) are isolated and never poison healthy shares.
+    IEnumOfflineFilesItemsCompat *subEnum = nullptr;
+    if (itemType == SC_ITEM_TYPE_SERVER || itemType == SC_ITEM_TYPE_SHARE ||
+        itemType == SC_ITEM_TYPE_DIRECTORY) {
+        IOfflineFilesItemContainerCompat *container = nullptr;
+        if (SUCCEEDED(item->QueryInterface(IID_IOfflineFilesItemContainerCompat,
+                                           reinterpret_cast<void **>(&container))) &&
+            container) {
+            constexpr DWORD kChildQueryFlags =
+                SC_ITEM_QUERY_CONNECTIONSTATE | SC_ITEM_QUERY_LOCALDIRTYBYTECOUNT;
+            HRESULT enumHr = container->EnumItems(kChildQueryFlags, &subEnum);
+            container->Release();
+            if (FAILED(enumHr)) {
+                SafeRelease(subEnum);
+                if (itemType == SC_ITEM_TYPE_SERVER || itemType == SC_ITEM_TYPE_SHARE) {
+                    return;
+                }
+            }
+        } else if (itemType == SC_ITEM_TYPE_SERVER || itemType == SC_ITEM_TYPE_SHARE) {
+            return;
+        }
+    }
+
+    bool effectivePinned = parentPinned;
+    if (itemType != SC_ITEM_TYPE_SERVER) {
+        effectivePinned = IsComItemPinned(item) || parentPinned;
+    }
+
+    if (itemType != SC_ITEM_TYPE_SERVER && matchesFilter) {
+        bool isSparse = false;
+        if (itemType == SC_ITEM_TYPE_FILE) {
+            IOfflineFilesFileItemCompat *fileItem = nullptr;
+            if (SUCCEEDED(item->QueryInterface(IID_IOfflineFilesFileItemCompat,
+                                               reinterpret_cast<void **>(&fileItem))) &&
+                fileItem) {
+                BOOL bSparse = FALSE;
+                if (SUCCEEDED(fileItem->IsSparse(&bSparse))) {
+                    isSparse = (bSparse != FALSE);
+                }
+                fileItem->Release();
+            }
+        }
+
+        bool isDirty = false;
+        IOfflineFilesChangeInfoCompat *chgInfo = nullptr;
+        if (SUCCEEDED(item->QueryInterface(IID_IOfflineFilesChangeInfoCompat,
+                                           reinterpret_cast<void **>(&chgInfo))) &&
+            chgInfo) {
+            BOOL bDirty = FALSE;
+            if (SUCCEEDED(chgInfo->IsDirty(&bDirty))) {
+                isDirty = (bDirty != FALSE);
+            }
+            chgInfo->Release();
+        }
+
+        int64_t lBytes = 0;
+        int64_t rBytes = 0;
+        IOfflineFilesDirtyInfoCompat *dirtyInfo = nullptr;
+        if (SUCCEEDED(item->QueryInterface(IID_IOfflineFilesDirtyInfoCompat,
+                                           reinterpret_cast<void **>(&dirtyInfo))) &&
+            dirtyInfo) {
+            LARGE_INTEGER liL{};
+            LARGE_INTEGER liR{};
+            if (SUCCEEDED(dirtyInfo->LocalDirtyByteCount(&liL)) && liL.QuadPart > 0) {
+                lBytes = liL.QuadPart;
+            }
+            if (SUCCEEDED(dirtyInfo->RemoteDirtyByteCount(&liR)) && liR.QuadPart > 0) {
+                rBytes = liR.QuadPart;
+            }
+            dirtyInfo->Release();
+        }
+
+        if (itemType == SC_ITEM_TYPE_FILE && effectivePinned && isSparse && rBytes <= 0) {
+            IOfflineFilesFileSysInfoCompat *fsInfo = nullptr;
+            if (SUCCEEDED(item->QueryInterface(IID_IOfflineFilesFileSysInfoCompat,
+                                               reinterpret_cast<void **>(&fsInfo))) &&
+                fsInfo) {
+                LARGE_INTEGER sz{};
+                if (SUCCEEDED(fsInfo->GetFileSize(SC_ITEM_COPY_REMOTE, &sz)) && sz.QuadPart > 0) {
+                    rBytes = sz.QuadPart;
+                } else if (SUCCEEDED(fsInfo->GetFileSize(SC_ITEM_COPY_LOCAL, &sz)) &&
+                           sz.QuadPart > 0) {
+                    rBytes = sz.QuadPart;
+                }
+                fsInfo->Release();
+            }
+        }
+
+        DWORD cs = 0;
+        DWORD reason = 1;
+        bool hasConnState = false;
+        bool isConflict = false;
+        IOfflineFilesConnectionInfoCompat *connInfo = nullptr;
+        if (SUCCEEDED(item->QueryInterface(IID_IOfflineFilesConnectionInfoCompat,
+                                           reinterpret_cast<void **>(&connInfo))) &&
+            connInfo) {
+            if (SUCCEEDED(connInfo->GetConnectState(&cs, &reason))) {
+                hasConnState = true;
+                if (cs == 1 && reason == 5) {
+                    isConflict = true;
+                }
+            }
+            connInfo->Release();
+        }
+
+        const bool isActiveItem = effectivePinned || isDirty || (lBytes > 0) || isConflict;
+        ++ctx.allNonServerItems;
+        if (isActiveItem) {
+            ++ctx.pinnedOrActiveItems;
+        }
+
+        if (itemType == SC_ITEM_TYPE_SHARE) {
+            AddUniquePath(ctx.allShares, itemPath);
+            if (isActiveItem) {
+                AddUniquePath(ctx.pinnedShares, itemPath);
+            }
+        } else {
+            std::wstring sr = ExtractUncShareRoot(itemPath);
+            if (!sr.empty()) {
+                AddUniquePath(ctx.allShares, sr);
+                if (isActiveItem) {
+                    AddUniquePath(ctx.pinnedShares, sr);
+                }
+            }
+        }
+
+        std::wstring host = ExtractUncHost(itemPath);
+        AddUniqueHostInsensitive(ctx.allHosts, host);
+        if (isActiveItem) {
+            AddUniqueHostInsensitive(ctx.pinnedHosts, host);
+        }
+
+        if ((itemType == SC_ITEM_TYPE_DIRECTORY || itemType == SC_ITEM_TYPE_SHARE) &&
+            effectivePinned) {
+            AddUniquePath(ctx.discoveredPinnedRoots, itemPath);
+        }
+
+        if (hasConnState) {
+            if (cs == 2 || cs == 3 || cs == 4) {
+                ctx.allSeenOnline = true;
+                if (isActiveItem) ctx.pinnedSeenOnline = true;
+            } else if (cs == 1) {
+                if (reason == 3) {
+                    ctx.allSeenSlowLink = true;
+                    if (isActiveItem) ctx.pinnedSeenSlowLink = true;
+                } else if (reason != 5) {
+                    ctx.out.seenOffline = true;
+                    if (isActiveItem) ctx.pinnedSeenOffline = true;
+                }
+            }
+        }
+
+        if (isConflict) {
+            ++ctx.out.raw.conflictCount;
+            int cSyncState = 0;
+            for (const auto &ev : ctx.eventConflicts) {
+                if (EqualsInsensitive(ev.path, itemPath)) {
+                    cSyncState = ev.syncState;
+                    break;
+                }
+            }
+            AppendPendingItemCapped(ctx.out.pendingItems, ctx.out.totalPendingFound, itemPath,
+                                    PendingItemKind::Conflict, (std::max)(lBytes, rBytes),
+                                    cSyncState, DescribeConflictSyncState(cSyncState));
+        } else if (isDirty || lBytes > 0) {
+            ++ctx.out.raw.dirtyCount;
+            if (lBytes > 0) ctx.out.raw.localDirtyBytes += lBytes;
+            AddUniquePath(ctx.out.dirtyPaths, itemPath);
+            AppendPendingItemCapped(ctx.out.pendingItems, ctx.out.totalPendingFound, itemPath,
+                                    PendingItemKind::PendingUpload, lBytes, 0, L"");
+        } else if (itemType == SC_ITEM_TYPE_FILE && effectivePinned &&
+                   (isSparse || rBytes > 0)) {
+            if (isSparse) {
+                ++ctx.out.raw.sparseCount;
+            }
+            if (rBytes > 0) {
+                ctx.out.raw.remoteDirtyBytes += rBytes;
+            }
+            AppendPendingItemCapped(ctx.out.pendingItems, ctx.out.totalPendingFound, itemPath,
+                                    PendingItemKind::PendingDownload, rBytes, 0, L"");
+        }
+    }
+
+    if (subEnum) {
+        IOfflineFilesItemCompat *batch[32]{};
+        ULONG fetched = 0;
+        while (!ctx.stopEvent || WaitForSingleObject(ctx.stopEvent, 0) != WAIT_OBJECT_0) {
+            fetched = 0;
+            HRESULT nhr = subEnum->Next(ARRAYSIZE(batch), batch, &fetched);
+            if (fetched == 0) {
+                break;
+            }
+            for (ULONG i = 0; i < fetched; ++i) {
+                WalkComItem(batch[i], effectivePinned, ctx, depth + 1);
+                SafeRelease(batch[i]);
+            }
+            if (nhr == S_FALSE) {
+                break;
+            }
+        }
+        SafeRelease(subEnum);
+    }
+}
+
+void FinalizeComWalkContext(const ComWalkContext &ctx, std::vector<std::wstring> &candidateHosts,
+                            bool &outSeenOnline, bool &outSeenSlowLink, WmiPollScanResult &out) {
+    if (ctx.pinnedOrActiveItems > 0) {
+        out.raw.totalItems = ctx.pinnedOrActiveItems;
+        outSeenOnline = ctx.pinnedSeenOnline;
+        outSeenSlowLink = ctx.pinnedSeenSlowLink;
+        out.seenOffline = ctx.pinnedSeenOffline;
+        for (const auto &s : ctx.pinnedShares) {
+            AddUniquePath(out.discoveredShares, s);
+        }
+        for (const auto &h : ctx.pinnedHosts) {
+            AddUniqueHostInsensitive(candidateHosts, h);
+        }
+    } else {
+        out.raw.totalItems = ctx.allNonServerItems;
+        outSeenOnline = ctx.allSeenOnline;
+        outSeenSlowLink = ctx.allSeenSlowLink;
+        for (const auto &s : ctx.allShares) {
+            AddUniquePath(out.discoveredShares, s);
+        }
+        for (const auto &h : ctx.allHosts) {
+            AddUniqueHostInsensitive(candidateHosts, h);
+        }
+    }
+}
+
+bool ScanOfflineFilesCom(IOfflineFilesCacheCompat *comCache, const AppSettings &cfg,
+                         const std::wstring &filterPath,
+                         const std::vector<EventConflictEntry> &eventConflicts, HANDLE stopEvent,
+                         const std::vector<std::wstring> *cachedRoots,
+                         std::vector<std::wstring> &discoveredPinnedRoots,
+                         std::vector<std::wstring> &candidateHosts, bool &outSeenOnline,
+                         bool &outSeenSlowLink, bool &outUsedCachedFastPath,
+                         WmiPollScanResult &out) {
+    outUsedCachedFastPath = false;
+    if (!comCache) {
+        return false;
+    }
+
+    constexpr DWORD kRootQueryFlags =
+        SC_ITEM_QUERY_CONNECTIONSTATE | SC_ITEM_QUERY_LOCALDIRTYBYTECOUNT;
+
+    if (!filterPath.empty()) {
+        ComWalkContext ctx{out, cfg, filterPath, eventConflicts, stopEvent, discoveredPinnedRoots};
+        void *foundUnk = nullptr;
+        HRESULT findHr = comCache->FindItem(filterPath.c_str(), kRootQueryFlags, &foundUnk);
+        if (SUCCEEDED(findHr) && foundUnk) {
+            IOfflineFilesItemCompat *item = nullptr;
+            if (SUCCEEDED(reinterpret_cast<IUnknown *>(foundUnk)->QueryInterface(
+                    IID_IOfflineFilesItemCompat, reinterpret_cast<void **>(&item))) &&
+                item) {
+                bool inheritedPin = HasPinnedAncestorCom(item);
+                WalkComItem(item, inheritedPin, ctx, 0);
+                item->Release();
+            }
+            reinterpret_cast<IUnknown *>(foundUnk)->Release();
+            FinalizeComWalkContext(ctx, candidateHosts, outSeenOnline, outSeenSlowLink, out);
+            outUsedCachedFastPath = true;
+            return true;
+        }
+        // If explicitly configured path is absent or inaccessible, treat cleanly as empty
+        return (findHr == static_cast<HRESULT>(HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) ||
+                findHr == static_cast<HRESULT>(HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) ||
+                findHr == static_cast<HRESULT>(HRESULT_FROM_WIN32(1272)));
+    }
+
+    // Fast path when cached pinned roots are already known: inspect only those subtrees via FindItem
+    if (cachedRoots && !cachedRoots->empty()) {
+        std::vector<std::wstring> collapsedRoots = CollapseRedundantUncRoots(*cachedRoots);
+        if (!collapsedRoots.empty()) {
+            WmiPollScanResult fastOut;
+            fastOut.raw.cscEnabled = out.raw.cscEnabled;
+            fastOut.raw.cscActive = out.raw.cscActive;
+            fastOut.raw.showCount = out.raw.showCount;
+            std::vector<std::wstring> fastPinned = discoveredPinnedRoots;
+            std::vector<std::wstring> fastHosts = candidateHosts;
+            ComWalkContext fastCtx{fastOut, cfg, filterPath, eventConflicts, stopEvent, fastPinned};
+
+            bool allOk = true;
+            for (const auto &root : collapsedRoots) {
+                if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) {
+                    allOk = false;
+                    break;
+                }
+                void *foundUnk = nullptr;
+                HRESULT findHr = comCache->FindItem(root.c_str(), kRootQueryFlags, &foundUnk);
+                if (FAILED(findHr) || !foundUnk) {
+                    allOk = false;
+                    break;
+                }
+                IOfflineFilesItemCompat *item = nullptr;
+                if (SUCCEEDED(reinterpret_cast<IUnknown *>(foundUnk)->QueryInterface(
+                        IID_IOfflineFilesItemCompat, reinterpret_cast<void **>(&item))) &&
+                    item) {
+                    bool inheritedPin = HasPinnedAncestorCom(item);
+                    WalkComItem(item, inheritedPin, fastCtx, 0);
+                    item->Release();
+                } else {
+                    allOk = false;
+                }
+                reinterpret_cast<IUnknown *>(foundUnk)->Release();
+                if (!allOk) {
+                    break;
+                }
+            }
+
+            if (allOk && !fastPinned.empty()) {
+                bool fOnline = false;
+                bool fSlow = false;
+                FinalizeComWalkContext(fastCtx, fastHosts, fOnline, fSlow, fastOut);
+                out = std::move(fastOut);
+                discoveredPinnedRoots = std::move(fastPinned);
+                candidateHosts = std::move(fastHosts);
+                outSeenOnline = fOnline;
+                outSeenSlowLink = fSlow;
+                outUsedCachedFastPath = true;
+                return true;
+            }
+        }
+    }
+
+    ComWalkContext ctx{out, cfg, filterPath, eventConflicts, stopEvent, discoveredPinnedRoots};
+    IOfflineFilesItemContainerCompat *rootContainer = nullptr;
+    if (FAILED(comCache->QueryInterface(IID_IOfflineFilesItemContainerCompat,
+                                        reinterpret_cast<void **>(&rootContainer))) ||
+        !rootContainer) {
+        return false;
+    }
+    IEnumOfflineFilesItemsCompat *rootEnum = nullptr;
+    HRESULT enumHr = rootContainer->EnumItems(kRootQueryFlags, &rootEnum);
+    rootContainer->Release();
+    if (FAILED(enumHr) || !rootEnum) {
+        SafeRelease(rootEnum);
+        return false;
+    }
+
+    IOfflineFilesItemCompat *batch[32]{};
+    ULONG fetched = 0;
+    while (!stopEvent || WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0) {
+        fetched = 0;
+        HRESULT nhr = rootEnum->Next(ARRAYSIZE(batch), batch, &fetched);
+        if (fetched == 0) {
+            break;
+        }
+        for (ULONG i = 0; i < fetched; ++i) {
+            WalkComItem(batch[i], false, ctx, 0);
+            SafeRelease(batch[i]);
+        }
+        if (nhr == S_FALSE) {
+            break;
+        }
+    }
+    SafeRelease(rootEnum);
+
+    FinalizeComWalkContext(ctx, candidateHosts, outSeenOnline, outSeenSlowLink, out);
+    return true;
+}
+
+WmiPollScanResult ScanOfflineFilesOnce(IOfflineFilesCacheCompat *comCache, IWbemLocator *&locator,
+                                       IWbemServices *&services, const AppSettings &cfg,
+                                       const CscStatus &csc,
                                        const std::vector<EventConflictEntry> &eventConflicts,
-                                       HANDLE stopEvent, ServerProbeCache *probeCache = nullptr) {
+                                       HANDLE stopEvent, ServerProbeCache *probeCache = nullptr,
+                                       const std::vector<std::wstring> *cachedRoots = nullptr,
+                                       bool *outUsedCachedFastPath = nullptr,
+                                       bool skipProbeIfCached = false) {
     WmiPollScanResult out;
+    if (outUsedCachedFastPath) {
+        *outUsedCachedFastPath = false;
+    }
     std::vector<std::wstring> redirected = DiscoverRedirectedKnownFolders();
     std::wstring filterPath = NormalizeUncPath(ExpandEnvStrings(cfg.monitoredPath));
 
@@ -607,10 +1127,7 @@ WmiPollScanResult ScanOfflineFilesOnce(IWbemLocator *&locator, IWbemServices *&s
 
     if (!filterPath.empty()) {
         AddUniquePath(out.discoveredShares, filterPath);
-        std::wstring host = ExtractUncHost(filterPath);
-        if (!host.empty()) {
-            candidateHosts.push_back(host);
-        }
+        AddUniqueHostInsensitive(candidateHosts, ExtractUncHost(filterPath));
     }
     for (const auto &rf : redirected) {
         if (filterPath.empty() || IsUncPathUnderPrefix(rf, filterPath)) {
@@ -619,13 +1136,7 @@ WmiPollScanResult ScanOfflineFilesOnce(IWbemLocator *&locator, IWbemServices *&s
             if (!shareRoot.empty()) {
                 AddUniquePath(out.discoveredShares, shareRoot);
             }
-            std::wstring host = ExtractUncHost(rf);
-            if (!host.empty() &&
-                std::find_if(candidateHosts.begin(), candidateHosts.end(),
-                             [&](const std::wstring &h) { return EqualsInsensitive(h, host); }) ==
-                    candidateHosts.end()) {
-                candidateHosts.push_back(host);
-            }
+            AddUniqueHostInsensitive(candidateHosts, ExtractUncHost(rf));
         }
     }
 
@@ -633,155 +1144,162 @@ WmiPollScanResult ScanOfflineFilesOnce(IWbemLocator *&locator, IWbemServices *&s
     bool seenSlowLink = false;
 
     if (csc.enabled && csc.active) {
-        if (!services && !ConnectWmiRootCimv2(locator, services)) {
-            SafeRelease(services);
+        bool usedFast = false;
+        bool comScanOk = ScanOfflineFilesCom(comCache, cfg, filterPath, eventConflicts, stopEvent,
+                                             cachedRoots, discoveredPinnedRoots, candidateHosts,
+                                             seenOnline, seenSlowLink, usedFast, out);
+        if (outUsedCachedFastPath) {
+            *outUsedCachedFastPath = usedFast;
         }
-
-        if (services) {
-            BSTR lang = SysAllocString(L"WQL");
-            BSTR query = SysAllocString(
-                L"SELECT ItemPath, ItemType, Sparse, ChangeInfo, DirtyInfo, ConnectionInfo, PinInfo "
-                L"FROM Win32_OfflineFilesItem");
-            IEnumWbemClassObject *enumerator = nullptr;
-            HRESULT qhr = WBEM_E_FAILED;
-            if (lang && query) {
-                qhr = services->ExecQuery(
-                    lang, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-                    nullptr, &enumerator);
-            }
-            if (lang) SysFreeString(lang);
-            if (query) SysFreeString(query);
-
-            if (FAILED(qhr)) {
+        if (comScanOk) {
+            out.wmiQueryOk = true;
+        } else {
+            if (!services && !ConnectWmiRootCimv2(locator, services)) {
                 SafeRelease(services);
-            } else if (enumerator) {
-                out.wmiQueryOk = true;
-                IWbemClassObject *batch[32]{};
-                ULONG returned = 0;
-                while (!stopEvent || WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0) {
-                    HRESULT nhr =
-                        enumerator->Next(WBEM_INFINITE, ARRAYSIZE(batch), batch, &returned);
-                    if (returned == 0) {
-                        break;
-                    }
-                    for (ULONG i = 0; i < returned; ++i) {
-                        IWbemClassObject *item = batch[i];
-                        std::wstring itemPath = GetStringProp(item, L"ItemPath");
-                        uint32_t itemType = GetUInt32Prop(item, L"ItemType", 0);
+            }
 
-                        if (!filterPath.empty() && !IsUncPathUnderPrefix(itemPath, filterPath)) {
-                            SafeRelease(batch[i]);
-                            continue;
+            if (services) {
+                BSTR lang = SysAllocString(L"WQL");
+                BSTR query = SysAllocString(
+                    L"SELECT ItemPath, ItemType, Sparse, ChangeInfo, DirtyInfo, ConnectionInfo, PinInfo "
+                    L"FROM Win32_OfflineFilesItem");
+                IEnumWbemClassObject *enumerator = nullptr;
+                HRESULT qhr = WBEM_E_FAILED;
+                if (lang && query) {
+                    qhr = services->ExecQuery(
+                        lang, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                        nullptr, &enumerator);
+                }
+                if (lang) SysFreeString(lang);
+                if (query) SysFreeString(query);
+
+                if (FAILED(qhr)) {
+                    SafeRelease(services);
+                } else if (enumerator) {
+                    out.wmiQueryOk = true;
+                    IWbemClassObject *batch[32]{};
+                    ULONG returned = 0;
+                    while (!stopEvent || WaitForSingleObject(stopEvent, 0) != WAIT_OBJECT_0) {
+                        HRESULT nhr =
+                            enumerator->Next(WBEM_INFINITE, ARRAYSIZE(batch), batch, &returned);
+                        if (returned == 0) {
+                            break;
                         }
+                        for (ULONG i = 0; i < returned; ++i) {
+                            IWbemClassObject *item = batch[i];
+                            std::wstring itemPath = GetStringProp(item, L"ItemPath");
+                            uint32_t itemType = GetUInt32Prop(item, L"ItemType", 0);
 
-                        ++out.raw.totalItems;
-
-                        if (itemType == 2) {
-                            AddUniquePath(out.discoveredShares, itemPath);
-                        } else if (itemType <= 2) {
-                            std::wstring sr = ExtractUncShareRoot(itemPath);
-                            if (!sr.empty()) {
-                                AddUniquePath(out.discoveredShares, sr);
+                            if (itemType == 3 ||
+                                (!filterPath.empty() &&
+                                 !IsUncPathUnderPrefix(itemPath, filterPath))) {
+                                SafeRelease(batch[i]);
+                                continue;
                             }
-                        }
-                        std::wstring host = ExtractUncHost(itemPath);
-                        if (!host.empty() &&
-                            std::find_if(candidateHosts.begin(), candidateHosts.end(),
-                                         [&](const std::wstring &h) {
-                                             return EqualsInsensitive(h, host);
-                                         }) == candidateHosts.end()) {
-                            candidateHosts.push_back(host);
-                        }
 
-                        if (itemType == 1 || itemType == 2) {
+                            ++out.raw.totalItems;
+
+                            if (itemType == 2) {
+                                AddUniquePath(out.discoveredShares, itemPath);
+                            } else if (itemType <= 2) {
+                                std::wstring sr = ExtractUncShareRoot(itemPath);
+                                if (!sr.empty()) {
+                                    AddUniquePath(out.discoveredShares, sr);
+                                }
+                            }
+                            AddUniqueHostInsensitive(candidateHosts, ExtractUncHost(itemPath));
+
+                            bool isPinned = false;
                             IWbemClassObject *pinInfo = GetEmbeddedObj(item, L"PinInfo");
                             if (pinInfo) {
-                                bool pinned = GetBoolProp(pinInfo, L"Pinned") ||
-                                              GetBoolProp(pinInfo, L"PinnedForUser") ||
-                                              GetBoolProp(pinInfo, L"PinnedForUserByPolicy");
-                                if (pinned) {
+                                isPinned = GetBoolProp(pinInfo, L"Pinned") ||
+                                           GetBoolProp(pinInfo, L"PinnedForUser") ||
+                                           GetBoolProp(pinInfo, L"PinnedForUserByPolicy") ||
+                                           GetBoolProp(pinInfo, L"PinnedForComputer") ||
+                                           GetBoolProp(pinInfo, L"PinnedForFolderRedirection");
+                                if ((itemType == 1 || itemType == 2) && isPinned) {
                                     AddUniquePath(discoveredPinnedRoots, itemPath);
                                 }
                                 SafeRelease(pinInfo);
                             }
-                        }
 
-                        bool isSparse = GetBoolProp(item, L"Sparse");
-                        if (isSparse) {
-                            ++out.raw.sparseCount;
-                        }
-
-                        bool isDirty = false;
-                        IWbemClassObject *changeInfo = GetEmbeddedObj(item, L"ChangeInfo");
-                        if (changeInfo) {
-                            isDirty = GetBoolProp(changeInfo, L"Dirty");
-                            if (isDirty) {
-                                ++out.raw.dirtyCount;
+                            bool isSparse = GetBoolProp(item, L"Sparse");
+                            if (isSparse && itemType == 0 && isPinned) {
+                                ++out.raw.sparseCount;
                             }
-                            SafeRelease(changeInfo);
-                        }
 
-                        int64_t lBytes = 0;
-                        int64_t rBytes = 0;
-                        IWbemClassObject *dirtyInfo = GetEmbeddedObj(item, L"DirtyInfo");
-                        if (dirtyInfo) {
-                            lBytes = GetInt64Prop(dirtyInfo, L"LocalDirtyByteCount", 0);
-                            rBytes = GetInt64Prop(dirtyInfo, L"RemoteDirtyByteCount", 0);
-                            if (lBytes > 0) out.raw.localDirtyBytes += lBytes;
-                            if (rBytes > 0) out.raw.remoteDirtyBytes += rBytes;
-                            SafeRelease(dirtyInfo);
-                        }
-
-                        bool isConflict = false;
-                        IWbemClassObject *connInfo = GetEmbeddedObj(item, L"ConnectionInfo");
-                        if (connInfo) {
-                            uint32_t cs = GetUInt32Prop(connInfo, L"ConnectState", 0);
-                            uint32_t reason = GetUInt32Prop(connInfo, L"OfflineReason", 1);
-                            if (cs == 2) {
-                                seenOnline = true;
-                            } else if (cs == 1) {
-                                if (reason == 3) {
-                                    seenSlowLink = true;
-                                } else if (reason == 5) {
-                                    isConflict = true;
-                                    ++out.raw.conflictCount;
-                                } else {
-                                    out.seenOffline = true;
+                            bool isDirty = false;
+                            IWbemClassObject *changeInfo = GetEmbeddedObj(item, L"ChangeInfo");
+                            if (changeInfo) {
+                                isDirty = GetBoolProp(changeInfo, L"Dirty");
+                                if (isDirty) {
+                                    ++out.raw.dirtyCount;
                                 }
+                                SafeRelease(changeInfo);
                             }
-                            SafeRelease(connInfo);
-                        }
 
-                        if (isConflict) {
-                            int cSyncState = 0;
-                            for (const auto &ev : eventConflicts) {
-                                if (EqualsInsensitive(ev.path, itemPath)) {
-                                    cSyncState = ev.syncState;
-                                    break;
+                            int64_t lBytes = 0;
+                            int64_t rBytes = 0;
+                            IWbemClassObject *dirtyInfo = GetEmbeddedObj(item, L"DirtyInfo");
+                            if (dirtyInfo) {
+                                lBytes = GetInt64Prop(dirtyInfo, L"LocalDirtyByteCount", 0);
+                                rBytes = GetInt64Prop(dirtyInfo, L"RemoteDirtyByteCount", 0);
+                                if (lBytes > 0) out.raw.localDirtyBytes += lBytes;
+                                if (rBytes > 0 && isPinned) out.raw.remoteDirtyBytes += rBytes;
+                                SafeRelease(dirtyInfo);
+                            }
+
+                            bool isConflict = false;
+                            IWbemClassObject *connInfo = GetEmbeddedObj(item, L"ConnectionInfo");
+                            if (connInfo) {
+                                uint32_t cs = GetUInt32Prop(connInfo, L"ConnectState", 0);
+                                uint32_t reason = GetUInt32Prop(connInfo, L"OfflineReason", 1);
+                                if (cs == 2 || cs == 3 || cs == 4) {
+                                    seenOnline = true;
+                                } else if (cs == 1) {
+                                    if (reason == 3) {
+                                        seenSlowLink = true;
+                                    } else if (reason == 5) {
+                                        isConflict = true;
+                                        ++out.raw.conflictCount;
+                                    } else {
+                                        out.seenOffline = true;
+                                    }
                                 }
+                                SafeRelease(connInfo);
                             }
-                            AppendPendingItemCapped(out.pendingItems, out.totalPendingFound,
-                                                    itemPath, PendingItemKind::Conflict,
-                                                    (std::max)(lBytes, rBytes), cSyncState,
-                                                    DescribeConflictSyncState(cSyncState));
-                        } else if (isDirty || lBytes > 0) {
-                            AddUniquePath(out.dirtyPaths, itemPath);
-                            AppendPendingItemCapped(out.pendingItems, out.totalPendingFound,
-                                                    itemPath, PendingItemKind::PendingUpload,
-                                                    lBytes, 0, L"");
-                        } else if (isSparse || rBytes > 0) {
-                            AppendPendingItemCapped(out.pendingItems, out.totalPendingFound,
-                                                    itemPath, PendingItemKind::PendingDownload,
-                                                    rBytes, 0, L"");
-                        }
 
-                        SafeRelease(batch[i]);
+                            if (isConflict) {
+                                int cSyncState = 0;
+                                for (const auto &ev : eventConflicts) {
+                                    if (EqualsInsensitive(ev.path, itemPath)) {
+                                        cSyncState = ev.syncState;
+                                        break;
+                                    }
+                                }
+                                AppendPendingItemCapped(out.pendingItems, out.totalPendingFound,
+                                                        itemPath, PendingItemKind::Conflict,
+                                                        (std::max)(lBytes, rBytes), cSyncState,
+                                                        DescribeConflictSyncState(cSyncState));
+                            } else if (isDirty || lBytes > 0) {
+                                AddUniquePath(out.dirtyPaths, itemPath);
+                                AppendPendingItemCapped(out.pendingItems, out.totalPendingFound,
+                                                        itemPath, PendingItemKind::PendingUpload,
+                                                        lBytes, 0, L"");
+                            } else if (itemType == 0 && isPinned && (isSparse || rBytes > 0)) {
+                                AppendPendingItemCapped(out.pendingItems, out.totalPendingFound,
+                                                        itemPath, PendingItemKind::PendingDownload,
+                                                        rBytes, 0, L"");
+                            }
+
+                            SafeRelease(batch[i]);
+                        }
+                        if (nhr == WBEM_S_FALSE) {
+                            break;
+                        }
                     }
-                    if (nhr == WBEM_S_FALSE) {
-                        break;
-                    }
+                    SafeRelease(enumerator);
                 }
-                SafeRelease(enumerator);
             }
         }
     }
@@ -820,53 +1338,53 @@ WmiPollScanResult ScanOfflineFilesOnce(IWbemLocator *&locator, IWbemServices *&s
 
     bool hostReachable = false;
     ULONGLONG probeNow = GetTickCount64();
-    if (seenSlowLink) {
-        out.raw.connectMode = ConnectMode::SlowLink;
-        hostReachable = true;
-        if (probeCache) {
-            probeCache->valid = true;
-            probeCache->tick = probeNow;
-            probeCache->reachable = true;
-            probeCache->forceRefresh = false;
-        }
-    } else if (seenOnline) {
-        out.raw.connectMode = ConnectMode::Online;
-        hostReachable = true;
-        if (probeCache) {
-            probeCache->valid = true;
-            probeCache->tick = probeNow;
-            probeCache->reachable = true;
-            probeCache->forceRefresh = false;
-        }
-    } else if (out.seenOffline || !candidateHosts.empty()) {
-        if (probeCache && probeCache->valid && !probeCache->forceRefresh &&
-            (probeNow - probeCache->tick) < 5000ULL) {
+    if (!candidateHosts.empty()) {
+        DWORD ttlMs = (probeCache && probeCache->reachable) ? 12000u : 4000u;
+        bool useCached = probeCache && probeCache->valid && !probeCache->forceRefresh &&
+                         (skipProbeIfCached || (probeNow - probeCache->tick) < ttlMs);
+        if (useCached) {
             hostReachable = probeCache->reachable;
+            out.lastSmbRttMs = probeCache->lastRttMs;
         } else {
+            double measuredRtt = -1.0;
             for (const auto &h : candidateHosts) {
-                if (ProbeSmbPort445(h, 1200)) {
+                double rtt = 0.0;
+                if (MeasureSmbPort445Rtt(h, 900, rtt)) {
                     hostReachable = true;
+                    measuredRtt = rtt;
                     break;
                 }
             }
+            out.lastSmbRttMs = hostReachable ? measuredRtt : -1.0;
             if (probeCache) {
                 probeCache->valid = true;
                 probeCache->tick = probeNow;
                 probeCache->reachable = hostReachable;
+                probeCache->lastRttMs = out.lastSmbRttMs;
                 probeCache->forceRefresh = false;
             }
         }
-        out.raw.connectMode = hostReachable ? ConnectMode::SlowLink : ConnectMode::Offline;
+        if (!hostReachable) {
+            out.raw.connectMode = ConnectMode::Offline;
+        } else if (seenSlowLink) {
+            out.raw.connectMode = ConnectMode::SlowLink;
+        } else if (seenOnline) {
+            out.raw.connectMode = ConnectMode::Online;
+        } else {
+            out.raw.connectMode = ConnectMode::SlowLink;
+        }
     } else {
         out.raw.connectMode = ConnectMode::Unknown;
     }
     out.raw.serverReachable = hostReachable;
     out.candidateHosts = candidateHosts;
 
+    discoveredPinnedRoots = CollapseRedundantUncRoots(discoveredPinnedRoots);
+    out.pinnedRoots = discoveredPinnedRoots;
+
     if (!filterPath.empty()) {
         AddUniquePath(out.targets, filterPath);
     } else {
-        discoveredPinnedRoots = CollapseRedundantUncRoots(discoveredPinnedRoots);
         for (const auto &p : discoveredPinnedRoots) {
             AddUniquePath(out.targets, p);
         }
@@ -883,7 +1401,7 @@ WmiPollScanResult ScanOfflineFilesOnce(IWbemLocator *&locator, IWbemServices *&s
     } else if (out.targets.empty() && out.discoveredShares.empty()) {
         out.sharesDesc = L"None detected yet (enable Always Available Offline on a share/folder)";
     } else {
-        const auto &list = out.discoveredShares.empty() ? out.targets : out.discoveredShares;
+        const auto &list = out.targets.empty() ? out.discoveredShares : out.targets;
         for (size_t i = 0; i < list.size() && i < 4; ++i) {
             if (i > 0) out.sharesDesc += L", ";
             out.sharesDesc += list[i];
@@ -1042,16 +1560,17 @@ private:
     volatile LONG conflictCount_ = 0;
 };
 
-// COM IOfflineFilesEvents Sink
-class CscEventsSink : public IOfflineFilesEventsCompat {
+// COM IOfflineFilesEvents / IOfflineFilesEvents2 Sink
+class CscEventsSink : public IOfflineFilesEvents2Compat {
 public:
     explicit CscEventsSink(SyncMonitor *owner) : owner_(owner) {}
     virtual ~CscEventsSink() = default;
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
         if (!ppv) return E_POINTER;
-        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IOfflineFilesEventsCompat)) {
-            *ppv = static_cast<IOfflineFilesEventsCompat *>(this);
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IOfflineFilesEventsCompat) ||
+            IsEqualIID(riid, IID_IOfflineFilesEvents2Compat)) {
+            *ppv = static_cast<IOfflineFilesEvents2Compat *>(this);
             AddRef();
             return S_OK;
         }
@@ -1071,21 +1590,26 @@ public:
         return r;
     }
 
-    HRESULT STDMETHODCALLTYPE CacheMoved(LPCWSTR, LPCWSTR) override { Wake(false); return S_OK; }
+    HRESULT STDMETHODCALLTYPE CacheMoved(LPCWSTR, LPCWSTR) override {
+        WakeFullScan();
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE CacheIsFull() override { Wake(false); return S_OK; }
     HRESULT STDMETHODCALLTYPE CacheIsCorrupted() override { Wake(false); return S_OK; }
     HRESULT STDMETHODCALLTYPE Enabled(BOOL) override { Wake(false); return S_OK; }
     HRESULT STDMETHODCALLTYPE EncryptionChanged(BOOL, BOOL, BOOL, BOOL) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE SyncBegin(const GUID *) override {
+        InterlockedExchange(&evItemsDone_, 0);
         if (owner_) {
-            owner_->OnComSyncBegin();
+            owner_->OnComSyncBegin(false);
         } else {
             Wake(false);
         }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SyncFileResult(const GUID *, LPCWSTR pszFile, HRESULT) override {
-        if (owner_ && pszFile && pszFile[0] != L'\0') {
+        if (owner_ && pszFile && pszFile[0] != L'\0' &&
+            owner_->ShouldAcceptEventsSinkProgress()) {
             int done = InterlockedIncrement(&evItemsDone_);
             owner_->OnComSyncProgress(done, done + 1, pszFile);
         }
@@ -1116,7 +1640,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE SyncEnd(const GUID *, HRESULT hrResult) override {
         InterlockedExchange(&evItemsDone_, 0);
-        if (owner_) owner_->OnComSyncEnd(hrResult);
+        if (owner_) owner_->OnComSyncEnd(hrResult, false);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE NetTransportArrived() override { Wake(true); return S_OK; }
@@ -1125,8 +1649,14 @@ public:
     HRESULT STDMETHODCALLTYPE ItemReconnected(LPCWSTR, OFFLINEFILES_ITEM_TYPE) override { Wake(true); return S_OK; }
     HRESULT STDMETHODCALLTYPE ItemAvailableOffline(LPCWSTR, OFFLINEFILES_ITEM_TYPE) override { Wake(false); return S_OK; }
     HRESULT STDMETHODCALLTYPE ItemNotAvailableOffline(LPCWSTR, OFFLINEFILES_ITEM_TYPE) override { Wake(false); return S_OK; }
-    HRESULT STDMETHODCALLTYPE ItemPinned(LPCWSTR, OFFLINEFILES_ITEM_TYPE) override { Wake(false); return S_OK; }
-    HRESULT STDMETHODCALLTYPE ItemNotPinned(LPCWSTR, OFFLINEFILES_ITEM_TYPE) override { Wake(false); return S_OK; }
+    HRESULT STDMETHODCALLTYPE ItemPinned(LPCWSTR, OFFLINEFILES_ITEM_TYPE) override {
+        WakeFullScan();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE ItemNotPinned(LPCWSTR, OFFLINEFILES_ITEM_TYPE) override {
+        WakeFullScan();
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE ItemModified(
         LPCWSTR pszPath, OFFLINEFILES_ITEM_TYPE, BOOL, BOOL) override {
         if (owner_ && pszPath && pszPath[0] != L'\0') {
@@ -1173,9 +1703,42 @@ public:
     HRESULT STDMETHODCALLTYPE DataLost() override { Wake(false); return S_OK; }
     HRESULT STDMETHODCALLTYPE Ping() override { return S_OK; }
 
+    // IOfflineFilesEvents2 methods
+    HRESULT STDMETHODCALLTYPE ItemReconnectBegin() override { Wake(false); return S_OK; }
+    HRESULT STDMETHODCALLTYPE ItemReconnectEnd() override { Wake(false); return S_OK; }
+    HRESULT STDMETHODCALLTYPE CacheEvictBegin() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE CacheEvictEnd() override { Wake(false); return S_OK; }
+    HRESULT STDMETHODCALLTYPE BackgroundSyncBegin(DWORD) override {
+        InterlockedExchange(&evItemsDone_, 0);
+        if (owner_) {
+            owner_->OnComSyncBegin(true);
+        } else {
+            Wake(false);
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE BackgroundSyncEnd(DWORD) override {
+        InterlockedExchange(&evItemsDone_, 0);
+        if (owner_) {
+            owner_->OnComSyncEnd(S_OK, true);
+        } else {
+            Wake(false);
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE PolicyChangeDetected() override { WakeFullScan(); return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreferenceChangeDetected() override { Wake(false); return S_OK; }
+    HRESULT STDMETHODCALLTYPE SettingsChangesApplied() override { WakeFullScan(); return S_OK; }
+
 private:
     void Wake(bool reconnect) {
         if (owner_) owner_->OnComEventWake(reconnect, nullptr, nullptr, 0);
+    }
+    void WakeFullScan() {
+        if (owner_) {
+            InterlockedExchange(&owner_->forceFullScan_, 1);
+            owner_->OnComEventWake(false, nullptr, nullptr, 0);
+        }
     }
 
     volatile LONG refCount_ = 1;
@@ -1242,10 +1805,25 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE SyncItemResult(
-        LPCWSTR pszFile, HRESULT, void *, OFFLINEFILES_OP_RESPONSE *pResponse) override {
+        LPCWSTR pszFile, HRESULT hrItem, void *pItem,
+        OFFLINEFILES_OP_RESPONSE *pResponse) override {
         ++completed_;
         if (seen_ < completed_) seen_ = completed_;
         if (owner_) {
+            if (SUCCEEDED(hrItem) && pItem) {
+                IOfflineFilesFileSysInfoCompat *fsInfo = nullptr;
+                if (SUCCEEDED(reinterpret_cast<IUnknown *>(pItem)->QueryInterface(
+                        IID_IOfflineFilesFileSysInfoCompat,
+                        reinterpret_cast<void **>(&fsInfo))) &&
+                    fsInfo) {
+                    LARGE_INTEGER sz{};
+                    if (SUCCEEDED(fsInfo->GetFileSize(SC_ITEM_COPY_LOCAL, &sz)) &&
+                        sz.QuadPart > 0) {
+                        owner_->OnComSyncBytesCompleted(sz.QuadPart);
+                    }
+                    fsInfo->Release();
+                }
+            }
             owner_->OnComSyncProgress(completed_, seen_, pszFile);
         }
         if (pResponse) {
@@ -1410,8 +1988,15 @@ bool SyncMonitor::Start(HWND notifyHwnd, const AppSettings &initialSettings) {
     pendingEditPaths_.clear();
     targetedUploadPaths_.clear();
     activityLog_.clear();
+    cachedPinnedRoots_.clear();
     pendingSyncTrigger_ = settings_.syncOnStartup ? L"Startup Catch-Up" : L"";
+    deferredSyncTrigger_.clear();
+    deferredSyncArmedTick_ = 0;
+    lastFullDiscoveryTick_ = 0;
     externalSyncStartTick_ = 0;
+    externalSyncIsBackground_ = false;
+    syncStartCacheUsedBytes_ = 0;
+    syncCompletedBytes_ = 0;
     rateEstimator_.Reset();
     activeSyncFile_.clear();
     lastLocalEditTick_ = 0;
@@ -1424,6 +2009,7 @@ bool SyncMonitor::Start(HWND notifyHwnd, const AppSettings &initialSettings) {
     snapshot_.syncRunning = false;
     snapshot_.manualSyncRunning = false;
     snapshot_.paused = false;
+    snapshot_.lastSmbRttMs = -1.0;
     snapshot_.totalPendingCount = 0;
     snapshot_.transferBytesPerSec = 0.0;
     snapshot_.transferEtaSeconds = -1.0;
@@ -1444,8 +2030,14 @@ bool SyncMonitor::Start(HWND notifyHwnd, const AppSettings &initialSettings) {
     InterlockedExchange(&manualRequested_, 0);
     InterlockedExchange(&targetedUploadRequested_, 0);
     InterlockedExchange(&forceImmediateUpload_, 0);
+    InterlockedExchange(&syncRunning_, 0);
+    InterlockedExchange(&externalSyncRunning_, 0);
+    InterlockedExchange(&syncViaSyncCenter_, 0);
+    InterlockedExchange(&manualSyncRunning_, 0);
     InterlockedExchange(&forceCheckSync_, 0);
     InterlockedExchange(&forceProbe_, 1);
+    InterlockedExchange(&forceFullScan_, 1);
+    InterlockedExchange(&watchSuspended_, 0);
     InterlockedExchange(&comItemsCompleted_, 0);
     InterlockedExchange(&comItemsTotal_, 0);
 
@@ -1527,12 +2119,15 @@ void SyncMonitor::UpdateSettings(const AppSettings &settings) {
         rateEstimator_.Reset();
         pendingEditPaths_.clear();
         targetedUploadPaths_.clear();
+        cachedPinnedRoots_.clear();
+        lastFullDiscoveryTick_ = 0;
         uploadBackoffMs_ = 0;
     }
     LeaveCriticalSection(&cs_);
 
     if (pathChanged) {
         InterlockedExchange(&forceProbe_, 1);
+        InterlockedExchange(&forceFullScan_, 1);
     }
     if (watchReconfigEvent_) {
         SetEvent(watchReconfigEvent_);
@@ -1630,9 +2225,52 @@ bool SyncMonitor::IsPaused() const {
     return InterlockedCompareExchange(const_cast<LONG *>(&paused_), 0, 0) != 0;
 }
 
-void SyncMonitor::OnSystemWakeOrNetworkChange() {
-    InterlockedExchange(&forceCheckSync_, 1);
+void SyncMonitor::ArmDeferredSync(const wchar_t *triggerReason) {
+    if (!triggerReason || triggerReason[0] == L'\0') {
+        return;
+    }
+    EnterCriticalSection(&cs_);
+    if (settings_.syncOnReconnect) {
+        deferredSyncTrigger_ = triggerReason;
+        deferredSyncArmedTick_ = GetTickCount64();
+    }
+    LeaveCriticalSection(&cs_);
+    InterlockedExchange(&watchSuspended_, 0);
     InterlockedExchange(&forceProbe_, 1);
+    InterlockedExchange(&forceFullScan_, 1);
+    if (watchReconfigEvent_) {
+        SetEvent(watchReconfigEvent_);
+    }
+    if (pollWakeEvent_) {
+        SetEvent(pollWakeEvent_);
+    }
+}
+
+void SyncMonitor::OnSystemSuspend() {
+    InterlockedExchange(&watchSuspended_, 1);
+    InterlockedExchange(&forceProbe_, 1);
+    if (watchReconfigEvent_) {
+        SetEvent(watchReconfigEvent_);
+    }
+    if (pollWakeEvent_) {
+        SetEvent(pollWakeEvent_);
+    }
+}
+
+void SyncMonitor::OnSystemWake() {
+    ArmDeferredSync(L"Wake from Sleep");
+}
+
+void SyncMonitor::OnSessionUnlock() {
+    ArmDeferredSync(L"Session Unlock");
+}
+
+void SyncMonitor::OnNetworkInterfaceChanged() {
+    InterlockedExchange(&watchSuspended_, 0);
+    InterlockedExchange(&forceProbe_, 1);
+    if (watchReconfigEvent_) {
+        SetEvent(watchReconfigEvent_);
+    }
     if (pollWakeEvent_) {
         SetEvent(pollWakeEvent_);
     }
@@ -1670,8 +2308,22 @@ void SyncMonitor::OnComEventWake(bool networkOrReconnect, LPCWSTR conflictPathAd
         LeaveCriticalSection(&cs_);
     }
     if (networkOrReconnect) {
-        InterlockedExchange(&forceCheckSync_, 1);
-        InterlockedExchange(&forceProbe_, 1);
+        ULONGLONG nowTick = GetTickCount64();
+        bool allowReconnectSync = false;
+        EnterCriticalSection(&cs_);
+        bool busy = (InterlockedCompareExchange(&syncRunning_, 0, 0) != 0) ||
+                    (InterlockedCompareExchange(&externalSyncRunning_, 0, 0) != 0) ||
+                    (InterlockedCompareExchange(&syncRequested_, 0, 0) != 0);
+        bool recentDownload =
+            (lastDownloadSyncEndTick_ != 0 && (nowTick - lastDownloadSyncEndTick_) < 5000ULL);
+        bool recentAuto =
+            (lastAutoSyncTick_ != 0 && (nowTick - lastAutoSyncTick_) < 5000ULL);
+        allowReconnectSync = (!busy && !recentDownload && !recentAuto);
+        LeaveCriticalSection(&cs_);
+        if (allowReconnectSync) {
+            InterlockedExchange(&forceCheckSync_, 1);
+            InterlockedExchange(&forceProbe_, 1);
+        }
     }
     if (pollWakeEvent_) {
         SetEvent(pollWakeEvent_);
@@ -1691,18 +2343,36 @@ void SyncMonitor::RefreshSyncCenterTimeLocked() {
     }
 }
 
-void SyncMonitor::OnComSyncBegin() {
+void SyncMonitor::OnComSyncBegin(bool isBackground) {
+    bool notifyNow = false;
     EnterCriticalSection(&cs_);
-    if (InterlockedCompareExchange(&syncRunning_, 0, 0) == 0 && externalSyncStartTick_ == 0) {
-        externalSyncStartTick_ = GetTickCount64();
+    if (InterlockedCompareExchange(&syncRunning_, 0, 0) == 0) {
+        if (InterlockedCompareExchange(&externalSyncRunning_, 0, 0) == 0) {
+            InterlockedExchange(&externalSyncRunning_, 1);
+            InterlockedExchange(&comItemsCompleted_, 0);
+            InterlockedExchange(&comItemsTotal_, 0);
+            externalSyncStartTick_ = GetTickCount64();
+            externalSyncIsBackground_ = isBackground;
+            syncStartCacheUsedBytes_ = 0;
+            syncCompletedBytes_ = 0;
+            activeSyncFile_.clear();
+            snapshot_.syncRunning = true;
+            snapshot_.manualSyncRunning = false;
+            notifyNow = true;
+        } else if (isBackground) {
+            externalSyncIsBackground_ = true;
+        }
     }
     LeaveCriticalSection(&cs_);
+    if (notifyNow) {
+        PostUpdate();
+    }
     if (pollWakeEvent_) {
         SetEvent(pollWakeEvent_);
     }
 }
 
-void SyncMonitor::OnComSyncEnd(HRESULT hrResult) {
+void SyncMonitor::OnComSyncEnd(HRESULT hrResult, bool isBackground) {
     SYSTEMTIME now{};
     GetLocalTime(&now);
     ULONGLONG nowTick = GetTickCount64();
@@ -1710,13 +2380,33 @@ void SyncMonitor::OnComSyncEnd(HRESULT hrResult) {
         (hrResult == static_cast<HRESULT>(HRESULT_FROM_WIN32(ERROR_CANCELLED)) ||
          hrResult == E_ABORT);
     bool externalRun = (InterlockedCompareExchange(&syncRunning_, 0, 0) == 0);
+    bool notifyNow = false;
 
     EnterCriticalSection(&cs_);
     DWORD extDuration = 0;
-    if (externalRun && externalSyncStartTick_ != 0 && nowTick >= externalSyncStartTick_) {
+    bool hadActiveExternal = (externalRun && externalSyncStartTick_ != 0);
+    if (hadActiveExternal && nowTick >= externalSyncStartTick_) {
         extDuration = static_cast<DWORD>(nowTick - externalSyncStartTick_);
     }
-    externalSyncStartTick_ = 0;
+    bool wasBg = externalSyncIsBackground_ || isBackground;
+    int extItems = InterlockedCompareExchange(&comItemsCompleted_, 0, 0);
+    int64_t extBytes = syncCompletedBytes_;
+
+    if (externalRun) {
+        InterlockedExchange(&externalSyncRunning_, 0);
+        externalSyncStartTick_ = 0;
+        externalSyncIsBackground_ = false;
+        syncStartCacheUsedBytes_ = 0;
+        syncCompletedBytes_ = 0;
+        activeSyncFile_.clear();
+        snapshot_.syncRunning = false;
+        InterlockedExchange(&comItemsCompleted_, 0);
+        InterlockedExchange(&comItemsTotal_, 0);
+        notifyNow = true;
+    }
+
+    std::wstring extTrigger =
+        wasBg ? L"Windows Background Sync" : L"Sync Center / External";
 
     if (SUCCEEDED(hrResult)) {
         lastDownloadSyncEndTick_ = nowTick;
@@ -1725,34 +2415,54 @@ void SyncMonitor::OnComSyncEnd(HRESULT hrResult) {
         snapshot_.lastSyncError = 0;
         snapshot_.lastSyncErrorText.clear();
         RefreshSyncCenterTimeLocked();
-        if (externalRun) {
-            RecordActivityLocked(L"Background / External", extDuration, 0u, false,
-                                 L"Windows Offline Files sync");
+        if (hadActiveExternal) {
+            std::wstring detail = BuildSyncDetailText(
+                wasBg ? L"Windows scheduled sync" : L"Windows Sync Center",
+                extItems, extBytes);
+            RecordActivityLocked(extTrigger, extDuration, 0u, false, detail);
         }
     } else if (!cancelled) {
         DWORD err = static_cast<DWORD>(hrResult);
         snapshot_.lastSyncError = err;
         snapshot_.lastSyncErrorText = FormatSyncErrorFriendly(err);
-        if (externalRun) {
-            RecordActivityLocked(L"Background / External", extDuration, err, false,
+        if (hadActiveExternal) {
+            RecordActivityLocked(extTrigger, extDuration, err, false,
                                  snapshot_.lastSyncErrorText);
         }
-    } else if (externalRun) {
-        RecordActivityLocked(L"Background / External", extDuration, static_cast<DWORD>(hrResult),
+    } else if (hadActiveExternal) {
+        RecordActivityLocked(extTrigger, extDuration, static_cast<DWORD>(hrResult),
                              true, L"Cancelled");
     }
     LeaveCriticalSection(&cs_);
 
+    if (notifyNow) {
+        PostUpdate();
+    }
     if (pollWakeEvent_) {
         SetEvent(pollWakeEvent_);
     }
+}
+
+void SyncMonitor::OnComSyncBytesCompleted(int64_t deltaBytes) {
+    if (deltaBytes <= 0) {
+        return;
+    }
+    EnterCriticalSection(&cs_);
+    syncCompletedBytes_ += deltaBytes;
+    LeaveCriticalSection(&cs_);
+}
+
+bool SyncMonitor::ShouldAcceptEventsSinkProgress() const {
+    return (InterlockedCompareExchange(const_cast<LONG *>(&syncRunning_), 0, 0) == 0) ||
+           (InterlockedCompareExchange(const_cast<LONG *>(&syncViaSyncCenter_), 0, 0) != 0);
 }
 
 void SyncMonitor::OnLocalFileTouched(LPCWSTR path) {
     if (!path || path[0] == L'\0') {
         return;
     }
-    if (InterlockedCompareExchange(&syncRunning_, 0, 0) != 0) {
+    if (InterlockedCompareExchange(&syncRunning_, 0, 0) != 0 ||
+        InterlockedCompareExchange(&externalSyncRunning_, 0, 0) != 0) {
         return;
     }
 
@@ -1795,7 +2505,7 @@ void SyncMonitor::OnComSyncProgress(int completed, int total, LPCWSTR currentFil
     LeaveCriticalSection(&cs_);
 
     ULONGLONG now = GetTickCount64();
-    if (now - lastProgressWakeTick_ >= 400ULL) {
+    if (now - lastProgressWakeTick_ >= 250ULL) {
         lastProgressWakeTick_ = now;
         if (pollWakeEvent_) {
             SetEvent(pollWakeEvent_);
@@ -1915,13 +2625,17 @@ void SyncMonitor::RunWatchLoop() {
         return true;
     };
 
+    DWORD offlineBackoffMs = 10000u;
+
     while (WaitForSingleObject(stopEvent_, 0) != WAIT_OBJECT_0) {
         std::vector<std::wstring> roots;
         EnterCriticalSection(&cs_);
         roots = watchRoots_;
         LeaveCriticalSection(&cs_);
 
-        if (roots.empty()) {
+        bool suspended = (InterlockedCompareExchange(&watchSuspended_, 0, 0) != 0);
+        if (roots.empty() || suspended) {
+            offlineBackoffMs = 10000u;
             HANDLE idleHandles[2] = {stopEvent_, watchReconfigEvent_};
             DWORD w = WaitForMultipleObjects(2, idleHandles, FALSE, INFINITE);
             if (w == WAIT_OBJECT_0) {
@@ -1976,14 +2690,23 @@ void SyncMonitor::RunWatchLoop() {
                 }
             }
 
-            DWORD timeoutMs = anyFailedOpen ? 10000u : INFINITE;
+            if (!anyFailedOpen) {
+                offlineBackoffMs = 10000u;
+            }
+            DWORD timeoutMs = anyFailedOpen ? offlineBackoffMs : INFINITE;
             DWORD w = WaitForMultipleObjects(
                 static_cast<DWORD>(waitHandles.size()), waitHandles.data(), FALSE, timeoutMs);
 
             if (w == WAIT_OBJECT_0) {
                 break;
             }
-            if (w == WAIT_OBJECT_0 + 1 || w == WAIT_TIMEOUT) {
+            if (w == WAIT_OBJECT_0 + 1) {
+                offlineBackoffMs = 10000u;
+                needReopen = true;
+                break;
+            }
+            if (w == WAIT_TIMEOUT) {
+                offlineBackoffMs = (std::min<DWORD>)(60000ul, offlineBackoffMs * 2ul);
                 needReopen = true;
                 break;
             }
@@ -2077,9 +2800,18 @@ void SyncMonitor::RunPollLoop() {
         if (SUCCEEDED(evCache->QueryInterface(IID_IConnectionPointContainer,
                                               reinterpret_cast<void **>(&cpc))) &&
             cpc) {
-            if (SUCCEEDED(cpc->FindConnectionPoint(IID_IOfflineFilesEventsCompat, &cp)) && cp) {
+            bool useV2 = false;
+            if (SUCCEEDED(cpc->FindConnectionPoint(IID_IOfflineFilesEvents2Compat, &cp)) && cp) {
+                useV2 = true;
+            } else {
+                SafeRelease(cp);
+                cpc->FindConnectionPoint(IID_IOfflineFilesEventsCompat, &cp);
+            }
+            if (cp) {
                 evSink = new CscEventsSink(this);
-                IUnknown *sinkUnk = static_cast<IOfflineFilesEventsCompat *>(evSink);
+                IUnknown *sinkUnk = useV2
+                    ? static_cast<IUnknown *>(static_cast<IOfflineFilesEvents2Compat *>(evSink))
+                    : static_cast<IUnknown *>(static_cast<IOfflineFilesEventsCompat *>(evSink));
                 if (SUCCEEDED(cp->Advise(sinkUnk, &evCookie))) {
                     comEventsHooked = true;
                 } else {
@@ -2098,20 +2830,46 @@ void SyncMonitor::RunPollLoop() {
         bool awaitingCatchUp = false;
         std::vector<EventConflictEntry> evConflictsCopy;
         std::wstring curSyncFileCopy;
+        std::wstring deferredTriggerCopy;
+        ULONGLONG deferredTickCopy = 0;
+        std::vector<std::wstring> cachedRootsCopy;
+        ULONGLONG lastFullTickCopy = 0;
         EnterCriticalSection(&cs_);
         cfg = settings_;
         awaitingCatchUp = awaitingInitialCatchUp_;
         evConflictsCopy = eventConflicts_;
         curSyncFileCopy = activeSyncFile_;
+        deferredTriggerCopy = deferredSyncTrigger_;
+        deferredTickCopy = deferredSyncArmedTick_;
+        cachedRootsCopy = cachedPinnedRoots_;
+        lastFullTickCopy = lastFullDiscoveryTick_;
         LeaveCriticalSection(&cs_);
 
         if (InterlockedExchange(&forceProbe_, 0) != 0) {
             probeCache.forceRefresh = true;
         }
 
+        ULONGLONG scanNowTick = GetTickCount64();
+        bool syncRunningPre = (InterlockedCompareExchange(&syncRunning_, 0, 0) != 0);
+        bool externalRunningPre = (InterlockedCompareExchange(&externalSyncRunning_, 0, 0) != 0);
+        bool wantFullDiscovery = (InterlockedExchange(&forceFullScan_, 0) != 0) ||
+                                 cachedRootsCopy.empty() ||
+                                 lastFullTickCopy == 0 ||
+                                 (scanNowTick - lastFullTickCopy) >= 30000ULL;
+
         CscStatus csc = QueryOfflineFilesStatus();
+        bool usedCachedFastPath = false;
         WmiPollScanResult scan = ScanOfflineFilesOnce(
-            locator, services, cfg, csc, evConflictsCopy, stopEvent_, &probeCache);
+            evCache, locator, services, cfg, csc, evConflictsCopy, stopEvent_, &probeCache,
+            wantFullDiscovery ? nullptr : &cachedRootsCopy, &usedCachedFastPath,
+            syncRunningPre || externalRunningPre);
+
+        if (!usedCachedFastPath && csc.enabled && csc.active && scan.wmiQueryOk) {
+            EnterCriticalSection(&cs_);
+            cachedPinnedRoots_ = scan.pinnedRoots;
+            lastFullDiscoveryTick_ = scanNowTick;
+            LeaveCriticalSection(&cs_);
+        }
 
         if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) {
             break;
@@ -2144,17 +2902,32 @@ void SyncMonitor::RunPollLoop() {
 
         bool isPaused = IsPaused();
         bool syncRunning = (InterlockedCompareExchange(&syncRunning_, 0, 0) != 0);
+        bool externalRunning = (InterlockedCompareExchange(&externalSyncRunning_, 0, 0) != 0);
+        bool anySyncRunning = syncRunning || externalRunning;
         bool manualRunning = (InterlockedCompareExchange(&manualSyncRunning_, 0, 0) != 0);
 
+        ULONGLONG nowTick = GetTickCount64();
+        UINT64 curUsedBytes = 0;
+        bool hasCurUsed = (anySyncRunning && evCache && QueryCscUsedBytes(evCache, curUsedBytes));
+
         SyncRawMetrics &raw = scan.raw;
-        raw.syncRunning = syncRunning;
+        raw.syncRunning = anySyncRunning;
         raw.manualSyncRunning = manualRunning;
         raw.isPaused = isPaused;
         raw.syncItemsCompleted = InterlockedCompareExchange(&comItemsCompleted_, 0, 0);
         raw.syncItemsTotal = InterlockedCompareExchange(&comItemsTotal_, 0, 0);
         if (syncRunning) {
             raw.syncElapsedSec =
-                static_cast<double>(GetTickCount64() - syncStartTick_) / 1000.0;
+                static_cast<double>(nowTick >= syncStartTick_ ? (nowTick - syncStartTick_) : 0ULL) /
+                1000.0;
+        } else if (externalRunning) {
+            ULONGLONG extStart = 0;
+            EnterCriticalSection(&cs_);
+            extStart = externalSyncStartTick_;
+            LeaveCriticalSection(&cs_);
+            raw.syncElapsedSec =
+                static_cast<double>((extStart > 0 && nowTick >= extStart) ? (nowTick - extStart) : 0ULL) /
+                1000.0;
         }
 
         if (!csc.enabled || !csc.active || (raw.totalItems == 0 && scan.targets.empty())) {
@@ -2169,41 +2942,52 @@ void SyncMonitor::RunPollLoop() {
         prevReachable_ = raw.serverReachable;
         hasPrevReachable_ = true;
         bool forceRequested = (InterlockedExchange(&forceCheckSync_, 0) != 0);
+        bool syncQueued = (InterlockedCompareExchange(&syncRequested_, 0, 0) != 0);
+
+        if (!deferredTriggerCopy.empty() && deferredTickCopy != 0 &&
+            (nowTick - deferredTickCopy) > 10ULL * 60ULL * 1000ULL) {
+            deferredTriggerCopy.clear();
+            EnterCriticalSection(&cs_);
+            deferredSyncTrigger_.clear();
+            deferredSyncArmedTick_ = 0;
+            LeaveCriticalSection(&cs_);
+        }
 
         bool shouldTriggerCatchUp = false;
+        std::wstring nextSyncTrigger;
         DWORD debounceWaitOverrideMs = INFINITE;
-        ULONGLONG nowTick = GetTickCount64();
 
         if (!isPaused && csc.enabled && csc.active && raw.serverReachable &&
-            !scan.targets.empty() && !syncRunning) {
+            !scan.targets.empty() && !anySyncRunning && !syncQueued) {
             if (awaitingCatchUp) {
                 shouldTriggerCatchUp = true;
-            } else if (cfg.syncOnReconnect && (becameReachable || forceRequested)) {
-                EnterCriticalSection(&cs_);
-                awaitingInitialCatchUp_ = true;
-                LeaveCriticalSection(&cs_);
-                raw.awaitingInitialCatchUp = true;
+                nextSyncTrigger = L"Startup Catch-Up";
+            } else if (!deferredTriggerCopy.empty()) {
                 shouldTriggerCatchUp = true;
+                nextSyncTrigger = deferredTriggerCopy;
+            } else if (cfg.syncOnReconnect && (becameReachable || forceRequested)) {
+                shouldTriggerCatchUp = true;
+                nextSyncTrigger = L"VPN / Reconnect";
             }
         }
 
+        bool needWakeSync = false;
         if (shouldTriggerCatchUp) {
-            lastAutoSyncTick_ = nowTick;
             EnterCriticalSection(&cs_);
-            if (!awaitingCatchUp || pendingSyncTrigger_.empty()) {
-                pendingSyncTrigger_ =
-                    awaitingCatchUp ? L"Startup Catch-Up" : L"VPN / Reconnect";
-            } else if (becameReachable || forceRequested) {
-                pendingSyncTrigger_ = L"VPN / Reconnect";
-            }
+            lastAutoSyncTick_ = nowTick;
+            awaitingInitialCatchUp_ = false;
+            deferredSyncTrigger_.clear();
+            deferredSyncArmedTick_ = 0;
+            pendingSyncTrigger_ = nextSyncTrigger;
             pendingEditPaths_.clear();
             lastLocalEditTick_ = 0;
             uploadBackoffMs_ = 0;
             LeaveCriticalSection(&cs_);
+            InterlockedExchange(&forceCheckSync_, 0);
             InterlockedExchange(&syncRequested_, 1);
-            SetEvent(syncWakeEvent_);
+            needWakeSync = true;
         } else if (!isPaused && csc.enabled && csc.active && raw.serverReachable &&
-                   !syncRunning && cfg.instantUploadOnEdit) {
+                   !anySyncRunning && !syncQueued && cfg.instantUploadOnEdit) {
             std::vector<std::wstring> candidatePaths;
             ULONGLONG editTick = 0;
             ULONGLONG attemptTick = 0;
@@ -2249,7 +3033,7 @@ void SyncMonitor::RunPollLoop() {
                     LeaveCriticalSection(&cs_);
                     InterlockedExchange(&forceImmediateUpload_, 0);
                     InterlockedExchange(&targetedUploadRequested_, 1);
-                    SetEvent(syncWakeEvent_);
+                    needWakeSync = true;
                 } else {
                     ULONGLONG remDebounce = (sinceEdit < debounceMs) ? (debounceMs - sinceEdit) : 0ULL;
                     ULONGLONG remBackoff =
@@ -2260,7 +3044,7 @@ void SyncMonitor::RunPollLoop() {
                         static_cast<DWORD>((std::max)(250ULL, (std::min)(1500ULL, rem + 120ULL)));
                 }
             }
-        } else if (raw.dirtyCount == 0 && !syncRunning) {
+        } else if (raw.dirtyCount == 0 && !anySyncRunning) {
             EnterCriticalSection(&cs_);
             pendingEditPaths_.clear();
             lastLocalEditTick_ = 0;
@@ -2268,21 +3052,47 @@ void SyncMonitor::RunPollLoop() {
             LeaveCriticalSection(&cs_);
         }
 
+        const bool effectiveSyncRunning = anySyncRunning || syncQueued || shouldTriggerCatchUp;
+        raw.syncRunning = effectiveSyncRunning;
+
+        if (effectiveSyncRunning && !curSyncFileCopy.empty()) {
+            AppendPendingItemCapped(scan.pendingItems, scan.totalPendingFound, curSyncFileCopy,
+                                    PendingItemKind::SyncingNow, 0, 0, L"Syncing");
+        }
+
         EnterCriticalSection(&cs_);
         RefreshSyncCenterTimeLocked();
         VisualComputation vis = ComputeVisualMetrics(raw, peaks_);
         int transferDir = 0;
         int64_t remainingBytes = 0;
+        int64_t bytesDone = 0;
         if (!isPaused && raw.cscEnabled && raw.cscActive && raw.serverReachable) {
             if (raw.dirtyCount > 0 || raw.localDirtyBytes > 0) {
                 transferDir = 1;
                 remainingBytes = raw.localDirtyBytes;
-            } else if (raw.remoteDirtyBytes > 0 || (raw.syncRunning && raw.sparseCount > 0)) {
+            } else if (raw.remoteDirtyBytes > 0 || raw.sparseCount > 0 || effectiveSyncRunning) {
                 transferDir = 2;
                 remainingBytes = raw.remoteDirtyBytes;
+                if (hasCurUsed) {
+                    if (externalRunning && syncStartCacheUsedBytes_ == 0) {
+                        syncStartCacheUsedBytes_ = curUsedBytes;
+                    }
+                    int64_t cacheDelta =
+                        (syncStartCacheUsedBytes_ > 0 && curUsedBytes > syncStartCacheUsedBytes_)
+                            ? static_cast<int64_t>(curUsedBytes - syncStartCacheUsedBytes_)
+                            : 0LL;
+                    if (externalRunning && cacheDelta > syncCompletedBytes_) {
+                        syncCompletedBytes_ = cacheDelta;
+                    }
+                    bytesDone = (std::max)(cacheDelta, syncCompletedBytes_);
+                } else {
+                    bytesDone = syncCompletedBytes_;
+                }
             }
         }
-        TransferEstimate est = rateEstimator_.Update(transferDir, remainingBytes, nowTick);
+        TransferEstimate est = rateEstimator_.UpdateWithProgress(
+            transferDir, remainingBytes, bytesDone, nowTick, raw.syncItemsCompleted,
+            raw.syncItemsTotal, raw.syncElapsedSec);
 
         snapshot_.state = vis.state;
         snapshot_.leftFill = vis.leftFill;
@@ -2300,31 +3110,34 @@ void SyncMonitor::RunPollLoop() {
         snapshot_.transferEtaSeconds = est.etaSeconds;
         snapshot_.connectMode = raw.connectMode;
         snapshot_.serverReachable = raw.serverReachable;
-        snapshot_.syncRunning = raw.syncRunning;
+        snapshot_.lastSmbRttMs = scan.lastSmbRttMs;
+        snapshot_.syncRunning = effectiveSyncRunning;
         snapshot_.manualSyncRunning = raw.manualSyncRunning;
         snapshot_.paused = raw.isPaused;
         snapshot_.hasConflicts = vis.hasConflicts;
         snapshot_.comEventsActive = comEventsHooked;
         snapshot_.statusText = vis.statusText;
         snapshot_.detectedSharesText = scan.sharesDesc;
-        snapshot_.currentSyncFile = syncRunning ? curSyncFileCopy : L"";
+        snapshot_.currentSyncFile = effectiveSyncRunning ? curSyncFileCopy : L"";
         snapshot_.detectedHosts = std::move(scan.candidateHosts);
         snapshot_.targetPaths = std::move(scan.targets);
         snapshot_.pendingItems = std::move(scan.pendingItems);
         snapshot_.tooltipText = BuildTooltip(snapshot_);
         LeaveCriticalSection(&cs_);
 
+        if (needWakeSync && syncWakeEvent_) {
+            SetEvent(syncWakeEvent_);
+        }
         PostUpdate();
 
-        DWORD waitMs = 1500;
-        if (!raw.syncRunning && raw.dirtyCount == 0 && !awaitingCatchUp && raw.sparseCount == 0) {
+        DWORD waitMs = 1000;
+        if (effectiveSyncRunning) {
+            waitMs = 500;
+        } else if (!isPaused && !deferredTriggerCopy.empty() && !raw.serverReachable) {
+            waitMs = 2500;
+        } else if (raw.dirtyCount == 0 && !awaitingCatchUp && raw.sparseCount == 0) {
             int baseSec = (std::max)(2, cfg.pollSeconds);
-            if (comEventsHooked) {
-                int idleSec = (std::min)(30, (std::max)(15, baseSec * 3));
-                waitMs = static_cast<DWORD>(idleSec * 1000);
-            } else {
-                waitMs = static_cast<DWORD>(baseSec * 1000);
-            }
+            waitMs = static_cast<DWORD>(baseSec * 1000);
         }
         if (debounceWaitOverrideMs < waitMs) {
             waitMs = debounceWaitOverrideMs;
@@ -2442,6 +3255,8 @@ void NotifySyncCenterHandlerUpdated() {
                                    IID_ISyncMgrControlCompat, reinterpret_cast<void **>(&sm))) &&
         sm) {
         sm->UpdateHandler(OFFLINE_FILES_SYNCMGR_HANDLER_ID, SC_SYNCMGR_CF_NOWAIT);
+        sm->UpdateEvents(OFFLINE_FILES_SYNCMGR_HANDLER_ID, nullptr, SC_SYNCMGR_CF_NOWAIT);
+        sm->UpdateConflicts(OFFLINE_FILES_SYNCMGR_HANDLER_ID, nullptr, SC_SYNCMGR_CF_NOWAIT);
         sm->Release();
     }
 }
@@ -2560,12 +3375,25 @@ void SyncMonitor::RunSyncLoop() {
                 continue;
             }
 
+            if (!comCache) {
+                CoCreateInstance(CLSID_OfflineFilesCacheCompat, nullptr, CLSCTX_ALL,
+                                 IID_IOfflineFilesCacheCompat,
+                                 reinterpret_cast<void **>(&comCache));
+            }
+            UINT64 usedBefore = 0;
+            QueryCscUsedBytes(comCache, usedBefore);
+
             InterlockedExchange(&comItemsCompleted_, 0);
             InterlockedExchange(&comItemsTotal_, 0);
             EnterCriticalSection(&cs_);
             activeSyncFile_.clear();
+            syncStartCacheUsedBytes_ = usedBefore;
+            syncCompletedBytes_ = 0;
+            externalSyncStartTick_ = 0;
+            externalSyncIsBackground_ = false;
             LeaveCriticalSection(&cs_);
 
+            InterlockedExchange(&externalSyncRunning_, 0);
             InterlockedExchange(&manualSyncRunning_, isManual ? 1 : 0);
             InterlockedExchange(&syncRunning_, 1);
             syncStartTick_ = GetTickCount64();
@@ -2579,6 +3407,7 @@ void SyncMonitor::RunSyncLoop() {
                 (isManual && !isTargetedResolve && !isTargetedUpload && useSyncCenter &&
                  filterPath.empty() && conflictPolicy == CONFLICT_LOG);
             if (trySyncCenter) {
+                InterlockedExchange(&syncViaSyncCenter_, 1);
                 bool scCancelled = false;
                 DWORD scErr = 0;
                 if (TryRunSyncCenterHandlerSync(stopEvent_, &paused_, scCancelled, scErr)) {
@@ -2586,6 +3415,7 @@ void SyncMonitor::RunSyncLoop() {
                     abortedByPauseOrStop = scCancelled;
                     err = scErr;
                 }
+                InterlockedExchange(&syncViaSyncCenter_, 0);
             }
 
             if (!ranViaSyncCenter) {
@@ -2598,17 +3428,12 @@ void SyncMonitor::RunSyncLoop() {
                     flags = SC_SYNC_FILLSPARSE | SC_SYNC_IN | SC_SYNC_OUT |
                             SC_SYNC_PINNEWFILES | SC_SYNC_PINFORUSER;
                     if (!isManual && !hadDirtyOrOffline) {
-                        flags |= SC_SYNC_SKIPSUSPENDEDDIRS | SC_SYNC_BACKGROUND;
+                        flags |= SC_SYNC_SKIPSUSPENDEDDIRS;
                     }
                 }
 
                 bool triedCom = false;
                 HRESULT syncHr = E_FAIL;
-                if (!comCache) {
-                    CoCreateInstance(CLSID_OfflineFilesCacheCompat, nullptr, CLSCTX_ALL,
-                                     IID_IOfflineFilesCacheCompat,
-                                     reinterpret_cast<void **>(&comCache));
-                }
 
                 if (comCache) {
                     triedCom = true;
@@ -2676,7 +3501,17 @@ void SyncMonitor::RunSyncLoop() {
                 syncTriggerLabel = L"Sync Center";
             }
 
+            UINT64 usedAfter = 0;
+            QueryCscUsedBytes(comCache, usedAfter);
+            int completedItemsCount = InterlockedCompareExchange(&comItemsCompleted_, 0, 0);
+
             EnterCriticalSection(&cs_);
+            int64_t cacheDelta =
+                (usedBefore > 0 && usedAfter > usedBefore)
+                    ? static_cast<int64_t>(usedAfter - usedBefore)
+                    : 0LL;
+            int64_t completedBytes = (std::max)(syncCompletedBytes_, cacheDelta);
+
             if (!isTargetedResolve && !isTargetedUpload) {
                 awaitingInitialCatchUp_ = false;
             }
@@ -2684,8 +3519,13 @@ void SyncMonitor::RunSyncLoop() {
                 lastDownloadSyncEndTick_ = endTick;
             }
             activeSyncFile_.clear();
+            syncStartCacheUsedBytes_ = 0;
+            syncCompletedBytes_ = 0;
 
             if (err == 0) {
+                if (!isTargetedUpload) {
+                    InterlockedExchange(&forceCheckSync_, 0);
+                }
                 snapshot_.hasCompletedSync = true;
                 snapshot_.lastSyncTime = now;
                 snapshot_.lastSyncError = 0;
@@ -2693,10 +3533,13 @@ void SyncMonitor::RunSyncLoop() {
                 RefreshSyncCenterTimeLocked();
                 uploadBackoffMs_ = 0;
 
-                std::wstring okDetail = ranViaSyncCenter
-                                            ? L"Sync Center handler"
-                                            : (std::to_wstring(paths.size()) +
-                                               (paths.size() == 1 ? L" path" : L" paths"));
+                std::wstring baseScope =
+                    ranViaSyncCenter
+                        ? L"Sync Center handler"
+                        : (std::to_wstring(paths.size()) +
+                           (paths.size() == 1 ? L" path" : L" paths"));
+                std::wstring okDetail =
+                    BuildSyncDetailText(baseScope, completedItemsCount, completedBytes);
                 RecordActivityLocked(syncTriggerLabel, durationMs, 0u, false, okDetail);
 
                 if (isTargetedResolve) {
@@ -2752,6 +3595,7 @@ void SyncMonitor::RunSyncLoop() {
                     } else {
                         uploadBackoffMs_ = 30000ULL;
                     }
+                    InterlockedExchange(&forceProbe_, 1);
                 }
             }
             LeaveCriticalSection(&cs_);
@@ -2760,6 +3604,7 @@ void SyncMonitor::RunSyncLoop() {
             InterlockedExchange(&manualSyncRunning_, 0);
             InterlockedExchange(&comItemsCompleted_, 0);
             InterlockedExchange(&comItemsTotal_, 0);
+            PostUpdate();
             SetEvent(pollWakeEvent_);
         }
     }
@@ -2789,56 +3634,71 @@ bool MeasureSmbPort445Rtt(const std::wstring &host, DWORD timeoutMs, double &out
 
     LARGE_INTEGER freq{};
     QueryPerformanceFrequency(&freq);
+    ULONGLONG startMs = GetTickCount64();
     bool connected = false;
-    for (ADDRINFOW *ptr = res; ptr != nullptr && !connected; ptr = ptr->ai_next) {
-        SOCKET sock = socket(ptr->ai_family, ptr->ai_socktype, ptr->ai_protocol);
-        if (sock == INVALID_SOCKET) {
-            continue;
-        }
-
-        u_long nonBlocking = 1;
-        ioctlsocket(sock, FIONBIO, &nonBlocking);
-
-        LARGE_INTEGER t0{};
-        QueryPerformanceCounter(&t0);
-        int rc = connect(sock, ptr->ai_addr, static_cast<int>(ptr->ai_addrlen));
-        if (rc == 0) {
-            LARGE_INTEGER t1{};
-            QueryPerformanceCounter(&t1);
-            if (freq.QuadPart > 0) {
-                outRttMs = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
-                           static_cast<double>(freq.QuadPart);
+    for (int pass = 0; pass < 2 && !connected; ++pass) {
+        for (ADDRINFOW *ptr = res; ptr != nullptr && !connected; ptr = ptr->ai_next) {
+            if (pass == 0 && ptr->ai_family != AF_INET) {
+                continue;
             }
-            connected = true;
-        } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
-            fd_set writeSet;
-            fd_set errSet;
-            FD_ZERO(&writeSet);
-            FD_ZERO(&errSet);
-            FD_SET(sock, &writeSet);
-            FD_SET(sock, &errSet);
+            if (pass == 1 && ptr->ai_family == AF_INET) {
+                continue;
+            }
+            ULONGLONG elapsedMs = GetTickCount64() - startMs;
+            if (elapsedMs >= timeoutMs) {
+                break;
+            }
+            DWORD remMs = static_cast<DWORD>(timeoutMs - elapsedMs);
 
-            timeval tv{};
-            tv.tv_sec = static_cast<long>(timeoutMs / 1000);
-            tv.tv_usec = static_cast<long>((timeoutMs % 1000) * 1000);
+            SOCKET sock = socket(ptr->ai_family, ptr->ai_socktype, ptr->ai_protocol);
+            if (sock == INVALID_SOCKET) {
+                continue;
+            }
 
-            if (select(0, nullptr, &writeSet, &errSet, &tv) > 0 && FD_ISSET(sock, &writeSet)) {
-                int soErr = 0;
-                int optLen = sizeof(soErr);
-                if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&soErr),
-                               &optLen) == 0 &&
-                    soErr == 0) {
-                    LARGE_INTEGER t1{};
-                    QueryPerformanceCounter(&t1);
-                    if (freq.QuadPart > 0) {
-                        outRttMs = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
-                                   static_cast<double>(freq.QuadPart);
+            u_long nonBlocking = 1;
+            ioctlsocket(sock, FIONBIO, &nonBlocking);
+
+            LARGE_INTEGER t0{};
+            QueryPerformanceCounter(&t0);
+            int rc = connect(sock, ptr->ai_addr, static_cast<int>(ptr->ai_addrlen));
+            if (rc == 0) {
+                LARGE_INTEGER t1{};
+                QueryPerformanceCounter(&t1);
+                if (freq.QuadPart > 0) {
+                    outRttMs = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                               static_cast<double>(freq.QuadPart);
+                }
+                connected = true;
+            } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                fd_set writeSet;
+                fd_set errSet;
+                FD_ZERO(&writeSet);
+                FD_ZERO(&errSet);
+                FD_SET(sock, &writeSet);
+                FD_SET(sock, &errSet);
+
+                timeval tv{};
+                tv.tv_sec = static_cast<long>(remMs / 1000);
+                tv.tv_usec = static_cast<long>((remMs % 1000) * 1000);
+
+                if (select(0, nullptr, &writeSet, &errSet, &tv) > 0 && FD_ISSET(sock, &writeSet)) {
+                    int soErr = 0;
+                    int optLen = sizeof(soErr);
+                    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&soErr),
+                                   &optLen) == 0 &&
+                        soErr == 0) {
+                        LARGE_INTEGER t1{};
+                        QueryPerformanceCounter(&t1);
+                        if (freq.QuadPart > 0) {
+                            outRttMs = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                                       static_cast<double>(freq.QuadPart);
+                        }
+                        connected = true;
                     }
-                    connected = true;
                 }
             }
+            closesocket(sock);
         }
-        closesocket(sock);
     }
 
     FreeAddrInfoW(res);
@@ -2874,10 +3734,17 @@ std::wstring FormatTimestampCompact(const SYSTEMTIME &localTime) {
 
 bool QueryOneShotStatusJson(const AppSettings &settings, std::string &outJson) {
     CscStatus csc = QueryOfflineFilesStatus();
+    IOfflineFilesCacheCompat *comCache = nullptr;
+    if (csc.enabled && csc.active) {
+        CoCreateInstance(CLSID_OfflineFilesCacheCompat, nullptr, CLSCTX_ALL,
+                         IID_IOfflineFilesCacheCompat, reinterpret_cast<void **>(&comCache));
+    }
     IWbemLocator *locator = nullptr;
     IWbemServices *services = nullptr;
     std::vector<EventConflictEntry> noEv;
-    WmiPollScanResult scan = ScanOfflineFilesOnce(locator, services, settings, csc, noEv, nullptr);
+    WmiPollScanResult scan =
+        ScanOfflineFilesOnce(comCache, locator, services, settings, csc, noEv, nullptr);
+    SafeRelease(comCache);
     SafeRelease(services);
     SafeRelease(locator);
 
@@ -2896,8 +3763,9 @@ bool QueryOneShotStatusJson(const AppSettings &settings, std::string &outJson) {
     if (!scan.candidateHosts.empty()) {
         smbHost = scan.candidateHosts[0];
     }
-    double smbRttMs = -1.0;
-    if (scan.raw.cscEnabled && scan.raw.cscActive && !smbHost.empty() && scan.raw.serverReachable) {
+    double smbRttMs = scan.lastSmbRttMs;
+    if (smbRttMs < 0.0 && scan.raw.cscEnabled && scan.raw.cscActive && !smbHost.empty() &&
+        scan.raw.serverReachable) {
         WSADATA wsaData{};
         bool wsaStarted = (WSAStartup(MAKEWORD(2, 2), &wsaData) == 0);
         double measured = 0.0;

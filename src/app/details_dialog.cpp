@@ -162,9 +162,10 @@ std::wstring BuildSummaryText(const SyncSnapshot &snap) {
     _snwprintf_s(
         buf, ARRAYSIZE(buf), _TRUNCATE,
         L"Status: %s   |   Connection: %s   |   Last Sync: %s%s%s\r\n"
-        L"Shares: %s   |   Cached: %d   |   Uploads: %d   |   Conflicts: %d",
+        L"Shares: %s   |   Cached: %d   |   Uploads: %d   |   Downloads: %d   |   Conflicts: %d",
         snap.statusText.c_str(), conn.c_str(), lastSync.c_str(), errStr.c_str(), xferStr.c_str(),
-        snap.detectedSharesText.c_str(), snap.totalItems, snap.dirtyCount, snap.conflictCount);
+        snap.detectedSharesText.c_str(), snap.totalItems, snap.dirtyCount, snap.sparseCount,
+        snap.conflictCount);
     return buf;
 }
 

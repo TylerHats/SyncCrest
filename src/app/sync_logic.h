@@ -281,7 +281,20 @@ inline VisualComputation ComputeVisualMetrics(const SyncRawMetrics &m, PeakTrack
         out.state = SyncVisualState::CatchingUp;
         out.leftFill = left;
         out.rightFill = 1.0f;
-        out.statusText = m.manualSyncRunning ? L"Syncing..." : L"Catching up...";
+        int pendingDlCount = 0;
+        if (m.sparseCount > 0) {
+            pendingDlCount = m.sparseCount;
+        } else if (m.syncRunning && m.syncItemsTotal > m.syncItemsCompleted) {
+            pendingDlCount = m.syncItemsTotal - m.syncItemsCompleted;
+        } else if (m.syncRunning && m.syncItemsTotal > 0) {
+            pendingDlCount = m.syncItemsTotal;
+        }
+        if (m.showCount && pendingDlCount > 0) {
+            out.statusText = (m.manualSyncRunning ? L"Syncing (" : L"Catching up (") +
+                             std::to_wstring(pendingDlCount) + L")";
+        } else {
+            out.statusText = m.manualSyncRunning ? L"Syncing..." : L"Catching up...";
+        }
         return out;
     }
 
@@ -419,6 +432,7 @@ struct TransferRateEstimator {
     bool initialized = false;
     int direction = 0;  // 0=none, 1=upload, 2=download
     int64_t prevBytes = 0;
+    int64_t prevTransferredBytes = 0;
     uint64_t prevTickMs = 0;
     double ewmaBytesPerSec = 0.0;
 
@@ -426,8 +440,29 @@ struct TransferRateEstimator {
         initialized = false;
         direction = 0;
         prevBytes = 0;
+        prevTransferredBytes = 0;
         prevTickMs = 0;
         ewmaBytesPerSec = 0.0;
+    }
+
+    void AccumulateRateSample(int64_t deltaBytes, double dtSec) {
+        if (deltaBytes > 0 && dtSec > 0.0) {
+            double inst = static_cast<double>(deltaBytes) / dtSec;
+            ewmaBytesPerSec =
+                (ewmaBytesPerSec <= 0.0) ? inst : (0.35 * inst + 0.65 * ewmaBytesPerSec);
+        }
+    }
+
+    double ComputeEta(int64_t remainingBytes, int itemsCompleted, int itemsTotal,
+                      double elapsedSec) const {
+        if (remainingBytes > 0 && ewmaBytesPerSec > 512.0) {
+            return static_cast<double>(remainingBytes) / ewmaBytesPerSec;
+        }
+        if (itemsTotal > itemsCompleted && itemsCompleted > 0 && elapsedSec >= 0.4) {
+            double secPerItem = elapsedSec / static_cast<double>(itemsCompleted);
+            return static_cast<double>(itemsTotal - itemsCompleted) * secPerItem;
+        }
+        return -1.0;
     }
 
     TransferEstimate Update(int dir, int64_t remainingBytes, uint64_t nowTickMs) {
@@ -440,6 +475,7 @@ struct TransferRateEstimator {
             initialized = true;
             direction = dir;
             prevBytes = remainingBytes;
+            prevTransferredBytes = 0;
             prevTickMs = nowTickMs;
             ewmaBytesPerSec = 0.0;
             return TransferEstimate{};
@@ -453,17 +489,55 @@ struct TransferRateEstimator {
         double dt = static_cast<double>(nowTickMs - prevTickMs) / 1000.0;
         if (dt >= 0.4) {
             int64_t delta = prevBytes - remainingBytes;
-            if (delta > 0) {
-                double inst = static_cast<double>(delta) / dt;
-                ewmaBytesPerSec =
-                    (ewmaBytesPerSec <= 0.0) ? inst : (0.35 * inst + 0.65 * ewmaBytesPerSec);
-            }
+            AccumulateRateSample(delta, dt);
             prevBytes = remainingBytes;
             prevTickMs = nowTickMs;
         }
 
         double eta = (ewmaBytesPerSec > 512.0) ? (remainingBytes / ewmaBytesPerSec) : -1.0;
         return {ewmaBytesPerSec, eta};
+    }
+
+    TransferEstimate UpdateWithProgress(int dir, int64_t remainingBytes,
+                                        int64_t transferredBytesTotal, uint64_t nowTickMs,
+                                        int itemsCompleted = 0, int itemsTotal = 0,
+                                        double elapsedSec = 0.0) {
+        if (dir == 0 ||
+            (remainingBytes <= 0 && transferredBytesTotal <= 0 && itemsTotal <= 0)) {
+            Reset();
+            return TransferEstimate{};
+        }
+
+        if (!initialized || dir != direction) {
+            initialized = true;
+            direction = dir;
+            prevBytes = remainingBytes;
+            prevTransferredBytes = transferredBytesTotal;
+            prevTickMs = nowTickMs;
+            ewmaBytesPerSec = 0.0;
+            return {0.0, ComputeEta(remainingBytes, itemsCompleted, itemsTotal, elapsedSec)};
+        }
+
+        if (nowTickMs > prevTickMs) {
+            double dt = static_cast<double>(nowTickMs - prevTickMs) / 1000.0;
+            if (dt >= 0.35) {
+                int64_t deltaRem = (prevBytes > 0 && remainingBytes >= 0 &&
+                                    prevBytes > remainingBytes)
+                                       ? (prevBytes - remainingBytes)
+                                       : 0;
+                int64_t deltaXfer = (transferredBytesTotal > prevTransferredBytes)
+                                        ? (transferredBytesTotal - prevTransferredBytes)
+                                        : 0;
+                int64_t delta = (std::max)(deltaRem, deltaXfer);
+                AccumulateRateSample(delta, dt);
+                prevBytes = remainingBytes;
+                prevTransferredBytes = transferredBytesTotal;
+                prevTickMs = nowTickMs;
+            }
+        }
+
+        return {ewmaBytesPerSec,
+                ComputeEta(remainingBytes, itemsCompleted, itemsTotal, elapsedSec)};
     }
 };
 

@@ -646,11 +646,11 @@ void BuildControls(HWND dlg, DialogState *st) {
 
     addCheck(L"Trigger catch-up sync automatically at startup / logon", IDC_CHK_SYNC_STARTUP,
              442, 126, 376, 22);
-    addCheck(L"Trigger catch-up sync when VPN / server reconnects", IDC_CHK_SYNC_RECONNECT,
+    addCheck(L"Auto-sync on wake, unlock, and VPN / server reconnect", IDC_CHK_SYNC_RECONNECT,
              442, 150, 376, 22);
     addCheck(L"Auto-upload local edits after", IDC_CHK_INSTANT_UPLOAD,
              442, 174, 202, 22);
-    addSpinNumber(IDC_ED_DEBOUNCE_SEC, IDC_UD_DEBOUNCE_SEC, L"3", 648, 173, 52, 23, 1, 30);
+    addSpinNumber(IDC_ED_DEBOUNCE_SEC, IDC_UD_DEBOUNCE_SEC, L"2", 648, 173, 52, 23, 1, 30);
     addLabel(L"sec", 706, 176, 38, 20);
     addCheck(L"Route \"Sync Now\" through Windows Sync Center", IDC_CHK_SYNC_CENTER_MANUAL,
              442, 200, 376, 22);

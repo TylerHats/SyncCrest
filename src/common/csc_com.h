@@ -29,6 +29,23 @@ constexpr DWORD SC_SYNC_SKIPSUSPENDEDDIRS = 0x00002000u;
 constexpr DWORD SC_SYNC_BACKGROUND = 0x00010000u;
 constexpr DWORD SC_SYNC_NONEWFILESOUT = 0x00020000u;
 
+// Item query flags from Windows SDK cscobj.h
+constexpr DWORD SC_ITEM_QUERY_REMOTEINFO = 0x00000001u;
+constexpr DWORD SC_ITEM_QUERY_CONNECTIONSTATE = 0x00000002u;
+constexpr DWORD SC_ITEM_QUERY_LOCALDIRTYBYTECOUNT = 0x00000004u;
+constexpr DWORD SC_ITEM_QUERY_REMOTEDIRTYBYTECOUNT = 0x00000008u;
+constexpr DWORD SC_ITEM_QUERY_INCLUDETRANSPARENTCACHE = 0x00000010u;
+
+// Item copy & item type constants from Windows SDK cscobj.h
+constexpr DWORD SC_ITEM_COPY_LOCAL = 0u;
+constexpr DWORD SC_ITEM_COPY_REMOTE = 1u;
+constexpr DWORD SC_ITEM_COPY_ORIGINAL = 2u;
+
+constexpr int SC_ITEM_TYPE_FILE = 0;
+constexpr int SC_ITEM_TYPE_DIRECTORY = 1;
+constexpr int SC_ITEM_TYPE_SHARE = 2;
+constexpr int SC_ITEM_TYPE_SERVER = 3;
+
 // {48C6BE7C-3871-43CC-B46F-1449A1BB2FF3}
 constexpr CLSID CLSID_OfflineFilesCacheCompat = {
     0x48C6BE7C, 0x3871, 0x43CC, {0xB4, 0x6F, 0x14, 0x49, 0xA1, 0xBB, 0x2F, 0xF3}};
@@ -52,6 +69,126 @@ constexpr IID IID_IOfflineFilesSyncConflictHandlerCompat = {
 // {E25585C1-0CAA-4EB1-873B-1CAE5B77C314}
 constexpr IID IID_IOfflineFilesEventsCompat = {
     0xE25585C1, 0x0CAA, 0x4EB1, {0x87, 0x3B, 0x1C, 0xAE, 0x5B, 0x77, 0xC3, 0x14}};
+
+// {1EAD8F56-FF76-4FAA-A795-6F6EF792498B}
+constexpr IID IID_IOfflineFilesEvents2Compat = {
+    0x1EAD8F56, 0xFF76, 0x4FAA, {0xA7, 0x95, 0x6F, 0x6E, 0xF7, 0x92, 0x49, 0x8B}};
+
+// {4A753DA6-E044-4F12-A718-5D14D079A906}
+constexpr IID IID_IOfflineFilesItemCompat = {
+    0x4A753DA6, 0xE044, 0x4F12, {0xA7, 0x18, 0x5D, 0x14, 0xD0, 0x79, 0xA9, 0x06}};
+
+// {8DFADEAD-26C2-4EFF-8A72-6B50723D9A00}
+constexpr IID IID_IOfflineFilesFileItemCompat = {
+    0x8DFADEAD, 0x26C2, 0x4EFF, {0x8A, 0x72, 0x6B, 0x50, 0x72, 0x3D, 0x9A, 0x00}};
+
+// {DA70E815-C361-4407-BC0B-0D7046E5F2CD}
+constexpr IID IID_IEnumOfflineFilesItemsCompat = {
+    0xDA70E815, 0xC361, 0x4407, {0xBC, 0x0B, 0x0D, 0x70, 0x46, 0xE5, 0xF2, 0xCD}};
+
+// {3836F049-9413-45DD-BF46-B5AAA82DC310}
+constexpr IID IID_IOfflineFilesItemContainerCompat = {
+    0x3836F049, 0x9413, 0x45DD, {0xBF, 0x46, 0xB5, 0xAA, 0xA8, 0x2D, 0xC3, 0x10}};
+
+// {5B2B0655-B3FD-497D-ADEB-BD156BC8355B}
+constexpr IID IID_IOfflineFilesPinInfoCompat = {
+    0x5B2B0655, 0xB3FD, 0x497D, {0xAD, 0xEB, 0xBD, 0x15, 0x6B, 0xC8, 0x35, 0x5B}};
+
+// {A96E6FA4-E0D1-4C29-960B-EE508FE68C72}
+constexpr IID IID_IOfflineFilesChangeInfoCompat = {
+    0xA96E6FA4, 0xE0D1, 0x4C29, {0x96, 0x0B, 0xEE, 0x50, 0x8F, 0xE6, 0x8C, 0x72}};
+
+// {0F50CE33-BAC9-4EAA-A11D-DA0E527D047D}
+constexpr IID IID_IOfflineFilesDirtyInfoCompat = {
+    0x0F50CE33, 0xBAC9, 0x4EAA, {0xA1, 0x1D, 0xDA, 0x0E, 0x52, 0x7D, 0x04, 0x7D}};
+
+// {EFB23A09-A867-4BE8-83A6-86969A7D0856}
+constexpr IID IID_IOfflineFilesConnectionInfoCompat = {
+    0xEFB23A09, 0xA867, 0x4BE8, {0x83, 0xA6, 0x86, 0x96, 0x9A, 0x7D, 0x08, 0x56}};
+
+// {BC1A163F-7BFD-4D88-9C66-96EA9A6A3D6B}
+constexpr IID IID_IOfflineFilesFileSysInfoCompat = {
+    0xBC1A163F, 0x7BFD, 0x4D88, {0x9C, 0x66, 0x96, 0xEA, 0x9A, 0x6A, 0x3D, 0x6B}};
+
+struct IOfflineFilesItemCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetItemType(OFFLINEFILES_ITEM_TYPE *pItemType) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPath(LPWSTR *ppszPath) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetParentItem(IOfflineFilesItemCompat **ppParent) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Refresh(DWORD dwQueryFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsMarkedForDeletion(BOOL *pbMarkedForDeletion) = 0;
+};
+
+struct IOfflineFilesFileItemCompat : public IOfflineFilesItemCompat {
+    virtual HRESULT STDMETHODCALLTYPE IsSparse(BOOL *pbSparse) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsEncrypted(BOOL *pbEncrypted) = 0;
+};
+
+struct IEnumOfflineFilesItemsCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Next(
+        ULONG celt, IOfflineFilesItemCompat **rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Skip(ULONG celt) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reset() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Clone(IEnumOfflineFilesItemsCompat **ppenum) = 0;
+};
+
+struct IOfflineFilesItemContainerCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE EnumItems(
+        DWORD dwQueryFlags, IEnumOfflineFilesItemsCompat **ppenum) = 0;
+    virtual HRESULT STDMETHODCALLTYPE EnumItemsEx(
+        void *pIncludeFileFilter, void *pIncludeDirFilter,
+        void *pExcludeFileFilter, void *pExcludeDirFilter,
+        DWORD dwQueryFlags, IEnumOfflineFilesItemsCompat **ppenum) = 0;
+};
+
+struct IOfflineFilesPinInfoCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE IsPinned(BOOL *pbPinned) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsPinnedForUser(
+        BOOL *pbPinnedForUser, BOOL *pbInherit) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsPinnedForUserByPolicy(
+        BOOL *pbPinnedForUser, BOOL *pbInherit) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsPinnedForComputer(
+        BOOL *pbPinnedForComputer, BOOL *pbInherit) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsPinnedForFolderRedirection(
+        BOOL *pbPinnedForFolderRedirection, BOOL *pbInherit) = 0;
+};
+
+struct IOfflineFilesChangeInfoCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE IsDirty(BOOL *pbDirty) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsDeletedOffline(BOOL *pbDeletedOffline) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsCreatedOffline(BOOL *pbCreatedOffline) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsLocallyModifiedData(BOOL *pbLocallyModifiedData) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsLocallyModifiedAttributes(
+        BOOL *pbLocallyModifiedAttributes) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsLocallyModifiedTime(BOOL *pbLocallyModifiedTime) = 0;
+};
+
+struct IOfflineFilesDirtyInfoCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE LocalDirtyByteCount(
+        LARGE_INTEGER *pLocalDirtyByteCount) = 0;
+    virtual HRESULT STDMETHODCALLTYPE RemoteDirtyByteCount(
+        LARGE_INTEGER *pRemoteDirtyByteCount) = 0;
+};
+
+struct IOfflineFilesConnectionInfoCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetConnectState(
+        DWORD *pConnectState, DWORD *pOfflineReason) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetConnectState(
+        HWND hwndParent, DWORD ConnectState, DWORD dwFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE TransitionOnline(
+        HWND hwndParent, DWORD dwFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE TransitionOffline(
+        HWND hwndParent, DWORD dwFlags, BOOL bForceOpenFiles, BOOL *pbOpenFiles) = 0;
+};
+
+struct IOfflineFilesFileSysInfoCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetAttributes(
+        DWORD copy, DWORD *pdwAttributes) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTimes(
+        DWORD copy, FILETIME *pftCreationTime, FILETIME *pftLastAccessTime,
+        FILETIME *pftLastWriteTime, FILETIME *pftChangeTime) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetFileSize(
+        DWORD copy, LARGE_INTEGER *pSize) = 0;
+};
 
 struct IOfflineFilesProgressCompat : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Begin(BOOL *pbAbort) = 0;
@@ -160,6 +297,18 @@ struct IOfflineFilesEventsCompat : public IUnknown {
         LPCWSTR pszPathOld, LPCWSTR pszPathNew, OFFLINEFILES_ITEM_TYPE ItemType) = 0;
     virtual HRESULT STDMETHODCALLTYPE DataLost() = 0;
     virtual HRESULT STDMETHODCALLTYPE Ping() = 0;
+};
+
+struct IOfflineFilesEvents2Compat : public IOfflineFilesEventsCompat {
+    virtual HRESULT STDMETHODCALLTYPE ItemReconnectBegin() = 0;
+    virtual HRESULT STDMETHODCALLTYPE ItemReconnectEnd() = 0;
+    virtual HRESULT STDMETHODCALLTYPE CacheEvictBegin() = 0;
+    virtual HRESULT STDMETHODCALLTYPE CacheEvictEnd() = 0;
+    virtual HRESULT STDMETHODCALLTYPE BackgroundSyncBegin(DWORD dwSyncControlFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE BackgroundSyncEnd(DWORD dwSyncControlFlags) = 0;
+    virtual HRESULT STDMETHODCALLTYPE PolicyChangeDetected() = 0;
+    virtual HRESULT STDMETHODCALLTYPE PreferenceChangeDetected() = 0;
+    virtual HRESULT STDMETHODCALLTYPE SettingsChangesApplied() = 0;
 };
 
 // Windows Sync Center (SyncMgr) handler & control definitions from Windows SDK SyncMgr.h

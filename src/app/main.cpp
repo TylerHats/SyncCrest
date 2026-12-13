@@ -82,6 +82,10 @@ struct AppState {
     HMODULE iphlpMod = nullptr;
     HANDLE netNotifyHandle = nullptr;
 
+    // Optional WTS session lock/unlock notification state
+    HMODULE wtsMod = nullptr;
+    bool wtsRegistered = false;
+
     UINT msgShutdown = 0;
     UINT msgOpenSettings = 0;
     UINT msgTaskbarCreated = 0;
@@ -108,6 +112,7 @@ struct AppState {
 
     // Z-order guard for Show Desktop (Win+D)
     bool allowZOrderOverride = false;
+    HWND cachedDesktopHost = nullptr;
     std::wstring lastTooltipText;
 
     // System tray icon & notification tracking
@@ -117,7 +122,10 @@ struct AppState {
     std::wstring lastTrayTip;
     bool prevNotifySnapValid = false;
     bool prevSyncRunning = false;
+    bool prevManualSyncRunning = false;
+    bool prevHadTransfer = false;
     int prevDirtyCount = 0;
+    int prevSparseCount = 0;
     int prevConflictCount = 0;
 
     // Shutdown Upload Guard
@@ -244,6 +252,43 @@ void RegisterNetworkChangeListener(HWND hwnd) {
     FreeLibrary(mod);
 }
 
+constexpr UINT SC_WM_WTSSESSION_CHANGE = 0x02B1u;
+constexpr WPARAM SC_WTS_CONSOLE_CONNECT = 0x1u;
+constexpr WPARAM SC_WTS_REMOTE_CONNECT = 0x3u;
+constexpr WPARAM SC_WTS_SESSION_LOGON = 0x5u;
+constexpr WPARAM SC_WTS_SESSION_UNLOCK = 0x8u;
+constexpr WPARAM SC_PBT_APMSUSPEND = 0x0004u;
+
+void RegisterSessionChangeListener(HWND hwnd) {
+    typedef BOOL(WINAPI *PFN_WTSRegisterSessionNotification)(HWND, DWORD);
+    HMODULE mod = LoadSystemLibrary(L"wtsapi32.dll");
+    if (!mod) return;
+
+    PFN_WTSRegisterSessionNotification pReg = nullptr;
+    if (ResolveProc(mod, "WTSRegisterSessionNotification", pReg) && pReg &&
+        pReg(hwnd, 0u)) {  // NOTIFY_FOR_THIS_SESSION = 0
+        g_app.wtsMod = mod;
+        g_app.wtsRegistered = true;
+        return;
+    }
+    FreeLibrary(mod);
+}
+
+void UnregisterSessionChangeListener(HWND hwnd) {
+    if (g_app.wtsRegistered && g_app.wtsMod) {
+        typedef BOOL(WINAPI *PFN_WTSUnRegisterSessionNotification)(HWND);
+        PFN_WTSUnRegisterSessionNotification pUnreg = nullptr;
+        if (ResolveProc(g_app.wtsMod, "WTSUnRegisterSessionNotification", pUnreg) && pUnreg) {
+            pUnreg(hwnd);
+        }
+        g_app.wtsRegistered = false;
+    }
+    if (g_app.wtsMod) {
+        FreeLibrary(g_app.wtsMod);
+        g_app.wtsMod = nullptr;
+    }
+}
+
 void UnregisterNetworkChangeListener() {
     if (g_app.netNotifyHandle && g_app.iphlpMod) {
         typedef DWORD(WINAPI *PFN_CancelMibChangeNotify2)(HANDLE);
@@ -331,7 +376,10 @@ void EnforceDesktopZOrder() {
         return;
     }
     HWND fg = GetForegroundWindow();
-    HWND desktopHost = FindDesktopHostWindow();
+    if (!g_app.cachedDesktopHost || !IsWindow(g_app.cachedDesktopHost)) {
+        g_app.cachedDesktopHost = FindDesktopHostWindow();
+    }
+    HWND desktopHost = g_app.cachedDesktopHost;
 
     if (desktopHost && IsDesktopForegroundWindow(fg, desktopHost)) {
         if (IsWindowBeforeInZOrder(desktopHost, g_app.hwnd)) {
@@ -345,7 +393,9 @@ void EnforceDesktopZOrder() {
         return;
     }
 
-    UpdateWindowPosZOrder(HWND_BOTTOM);
+    if (GetWindow(g_app.hwnd, GW_HWNDNEXT) != nullptr) {
+        UpdateWindowPosZOrder(HWND_BOTTOM);
+    }
 }
 
 void CALLBACK WinEventProc(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, DWORD) {
@@ -509,8 +559,9 @@ void RefreshTooltip() {
 std::wstring BuildCompactTrayTooltip(const SyncSnapshot &snap) {
     wchar_t buf[128]{};
     _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
-                 L"%s - %s | Pending: %d | Conflicts: %d",
-                 APP_NAME, snap.statusText.c_str(), snap.dirtyCount, snap.conflictCount);
+                 L"%s - %s | Up: %d | Down: %d | Conf: %d",
+                 APP_NAME, snap.statusText.c_str(), snap.dirtyCount, snap.sparseCount,
+                 snap.conflictCount);
     return buf;
 }
 
@@ -634,9 +685,19 @@ void MaybeSendTransitionNotifications(const SyncSnapshot &snap) {
     if (!g_app.prevNotifySnapValid) {
         g_app.prevNotifySnapValid = true;
         g_app.prevSyncRunning = snap.syncRunning;
+        g_app.prevManualSyncRunning = snap.manualSyncRunning;
         g_app.prevDirtyCount = snap.dirtyCount;
+        g_app.prevSparseCount = snap.sparseCount;
         g_app.prevConflictCount = snap.conflictCount;
+        g_app.prevHadTransfer =
+            snap.syncRunning && (snap.transferBytesPerSec > 0.0 || snap.sparseCount > 0 ||
+                                 snap.dirtyCount > 0);
         return;
+    }
+
+    if (snap.syncRunning &&
+        (snap.transferBytesPerSec > 0.0 || snap.sparseCount > 0 || snap.dirtyCount > 0)) {
+        g_app.prevHadTransfer = true;
     }
 
     if (g_app.settings.showNotifications && g_app.trayAdded && !g_app.demoMode) {
@@ -651,14 +712,21 @@ void MaybeSendTransitionNotifications(const SyncSnapshot &snap) {
             ShowTrayBalloon(L"SyncCrest - Uploads Complete",
                             L"All local offline edits have finished uploading.", NIIF_INFO);
         } else if (g_app.prevSyncRunning && !snap.syncRunning && snap.dirtyCount == 0 &&
-                   snap.conflictCount == 0 && !snap.paused && snap.cscActive) {
+                   snap.conflictCount == 0 && !snap.paused && snap.cscActive &&
+                   (g_app.prevManualSyncRunning || g_app.prevHadTransfer ||
+                    g_app.prevSparseCount > 0)) {
             ShowTrayBalloon(L"SyncCrest - In Sync",
                             L"Offline files are caught up and up to date.", NIIF_INFO);
         }
     }
 
+    if (!snap.syncRunning) {
+        g_app.prevHadTransfer = false;
+    }
     g_app.prevSyncRunning = snap.syncRunning;
+    g_app.prevManualSyncRunning = snap.manualSyncRunning;
     g_app.prevDirtyCount = snap.dirtyCount;
+    g_app.prevSparseCount = snap.sparseCount;
     g_app.prevConflictCount = snap.conflictCount;
 }
 
@@ -680,9 +748,11 @@ void ApplyDisplayModeVisibility() {
         if (!IsWindowVisible(g_app.hwnd)) {
             ShowWindow(g_app.hwnd, SW_SHOWNOACTIVATE);
         }
+        SetTimer(g_app.hwnd, IDT_ZORDER_GUARD, 2500, nullptr);
         RenderNow(true);
         EnforceDesktopZOrder();
     } else {
+        KillTimer(g_app.hwnd, IDT_ZORDER_GUARD);
         if (IsWindowVisible(g_app.hwnd)) {
             ShowWindow(g_app.hwnd, SW_HIDE);
         }
@@ -861,17 +931,19 @@ std::wstring BuildDiagnosticsReportText() {
         rttStr = L"fileserver: 42 ms (VPN / Slow-Link)";
     } else if (host.empty()) {
         rttStr = L"No SMB share host detected";
+    } else if (snap.lastSmbRttMs >= 0.0) {
+        rttStr = FormatSmbRttStatus(host, true, snap.lastSmbRttMs);
+    } else if (snap.serverReachable) {
+        rttStr = host + L": Reachable";
     } else {
-        double rttMs = 0.0;
-        bool reached = MeasureSmbPort445Rtt(host, 500, rttMs);
-        rttStr = FormatSmbRttStatus(host, reached, rttMs);
+        rttStr = FormatSmbRttStatus(host, false, 0.0);
     }
 
     int uploadCount = 0, downloadCount = 0, conflictItems = 0;
     for (const auto &it : snap.pendingItems) {
         if (it.kind == PendingItemKind::Conflict) ++conflictItems;
         else if (it.kind == PendingItemKind::PendingDownload) ++downloadCount;
-        else ++uploadCount;
+        else if (it.kind == PendingItemKind::PendingUpload) ++uploadCount;
     }
 
     std::wstring lastSyncStr =
@@ -1400,6 +1472,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
     }
     if (msg != 0 && msg == g_app.msgTaskbarCreated) {
+        g_app.cachedDesktopHost = nullptr;
         EnforceDesktopZOrder();
         UpdateTrayIcon(true);
         RenderNow(true);
@@ -1443,7 +1516,9 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                                            nullptr, WinEventProc, 0, 0,
                                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
-            SetTimer(hwnd, IDT_ZORDER_GUARD, 750, nullptr);
+            if (g_app.settings.displayMode != DISPLAY_TRAY) {
+                SetTimer(hwnd, IDT_ZORDER_GUARD, 2500, nullptr);
+            }
 
             if (g_app.demoMode) {
                 if (!g_app.demoFixedState.empty()) {
@@ -1461,6 +1536,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 }
             } else {
                 RegisterNetworkChangeListener(hwnd);
+                RegisterSessionChangeListener(hwnd);
                 g_app.monitor.Start(hwnd, g_app.settings);
             }
             return 0;
@@ -1620,16 +1696,30 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
 
         case WM_POWERBROADCAST: {
-            if (!g_app.demoMode &&
-                (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)) {
-                g_app.monitor.OnSystemWakeOrNetworkChange();
+            if (!g_app.demoMode) {
+                if (wParam == SC_PBT_APMSUSPEND) {
+                    g_app.monitor.OnSystemSuspend();
+                } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                    g_app.monitor.OnSystemWake();
+                    EnforceDesktopZOrder();
+                }
             }
             return TRUE;
         }
 
+        case SC_WM_WTSSESSION_CHANGE: {
+            if (!g_app.demoMode &&
+                (wParam == SC_WTS_SESSION_UNLOCK || wParam == SC_WTS_SESSION_LOGON ||
+                 wParam == SC_WTS_CONSOLE_CONNECT || wParam == SC_WTS_REMOTE_CONNECT)) {
+                g_app.monitor.OnSessionUnlock();
+                EnforceDesktopZOrder();
+            }
+            return 0;
+        }
+
         case WM_APP_NET_CHANGE: {
             if (!g_app.demoMode) {
-                g_app.monitor.OnSystemWakeOrNetworkChange();
+                g_app.monitor.OnNetworkInterfaceChanged();
             }
             return 0;
         }
@@ -1858,6 +1948,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             KillTimer(hwnd, IDT_ZORDER_SETTLE);
             KillTimer(hwnd, IDT_DEMO_STEP);
             SetShutdownGuardState(false, L"");
+            UnregisterSessionChangeListener(hwnd);
             UnregisterNetworkChangeListener();
             RemoveTrayIcon();
             if (g_app.fgHook) {

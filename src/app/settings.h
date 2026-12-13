@@ -54,8 +54,8 @@ struct AppSettings {
     bool textShadow = true;
     bool showLabel = true;
     bool showCount = true;
-    bool showTransferSpeed = false;  // Desktop widget only, default OFF
-    bool showTransferEta = false;    // Desktop widget only, default OFF
+    bool showTransferSpeed = true;   // Desktop widget transfer speed (MB/s)
+    bool showTransferEta = true;     // Desktop widget ETA
 
     // Monitoring, sync & protection
     std::wstring monitoredPath;    // Blank = Auto-detect; supports %USERNAME%
@@ -63,7 +63,7 @@ struct AppSettings {
     bool syncOnStartup = true;
     bool syncOnReconnect = true;
     bool instantUploadOnEdit = true;
-    int uploadDebounceSeconds = 3; // 1..30
+    int uploadDebounceSeconds = 2; // 1..30
     bool useSyncCenterForManualSync = true;
     int conflictPolicy = CONFLICT_LOG;
     bool shutdownGuard = true;

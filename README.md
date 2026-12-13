@@ -76,12 +76,12 @@ When working over VPNs, Windows automatically shifts redirected folders into **S
 ## Key Features
 
 * **Direct Windows CSC COM & Sync Center Integration**: Subscribes to `IOfflineFilesEvents` via `IConnectionPointContainer`, aligns timestamps with Windows Sync Center (`SyncMgr`), routes manual **Sync Now** through `ISyncMgrControl::StartHandlerSync` (with direct `IOfflineFilesCache::Synchronize` fallback), and surfaces clear human-readable errors in Pending &amp; Conflicts.
-* **Near-Instant Debounced Local Upload Watcher**: Combines `ReadDirectoryChangesW` with `IOfflineFilesEvents` to detect local saves (filtering temporary/Office lock files) and flush only changed items via targeted `SC_SYNC_OUT` after a configurable debounce (`1`–`30` s, default `3` s) — keeping Slow-Link VPN browsing instantaneous while edits reach the server promptly.
+* **Near-Instant Debounced Local Upload Watcher**: Combines `ReadDirectoryChangesW` with `IOfflineFilesEvents` to detect local saves (filtering temporary/Office lock files) and flush only changed items via targeted `SC_SYNC_OUT` after a configurable debounce (`1`–`30` s, default `2` s) — keeping Slow-Link VPN browsing instantaneous while edits reach the server promptly.
 * **Built-In Windows CSC / VPN Policy &amp; Metered Override**: Manage Microsoft `NetCache` Group Policy settings directly from Settings with UAC elevation — configure **Slow-Link Latency Threshold** (`Windows Default`, `Always Offline / Fast Local (1 ms)`, `Custom ms`, or `Disabled`), tighten **Slow-Link Background Sync Interval** (`1`–`1440` min), override **Metered / Hotspot Network Blocking** (`SyncEnabledForCostedNetwork`), and view **Live SMB RTT (`ms`)** updated every `2` seconds while Settings is open.
 * **Synchronized Desktop &amp; System Tray Indicators**: Run **Both Desktop Widget &amp; System Tray** (default), **Desktop Widget Only**, or **System Tray Icon Only**, complete with optional tray balloon transition alerts for catch-ups, completed uploads, and sync conflicts.
 * **System Dark &amp; Light Mode Throughout**: Automatically follows Windows `AppsUseLightTheme` / `SystemUsesLightTheme` (`WM_SETTINGCHANGE` `ImmersiveColorSet`) across the desktop card, tray arc, Settings, Pending &amp; Conflicted Files, Setup/Uninstall wizards, and native Win32 right-click popup menus.
 * **Per-Item &amp; Mixed-Type Conflict Resolution**: Filter lists (`All Pending`, `Conflicts Only`, `Pending Uploads`, `Pending Downloads`), click column headers to group conflict subtypes (`Modified Both`, `Deleted on Server`, `Deleted Locally`, `File vs Folder`), multi-select (`Ctrl+A` or **Select Same Conflict Type**), and batch-resolve via **Keep Local**, **Keep Server**, **Keep Newer** (automatically guarding against delete and file-vs-folder overwrites), or **Keep Both** (renamed conflict copy). Supports up to 2,000 displayed items with total overflow tracking.
-* **Optional Desktop-Only Transfer Speed &amp; ETA (Default Off)**: Enable **Show transfer speed (`MB/s`)** and/or **Show transfer ETA** (`s`, `m s`, `h m s`) independently for active uploads/downloads on the desktop widget without cluttering the simplified system tray icon.
+* **Desktop-Only Transfer Speed &amp; ETA (Default On)**: Enable **Show transfer speed (`MB/s`)** and/or **Show transfer ETA** (`s`, `m s`, `h m s`) independently for active uploads/downloads on the desktop widget without cluttering the simplified system tray icon.
 * **Zero-Bloat Automatic Corner &amp; Edge Anchoring**: Dragging the desktop widget automatically anchors it relative to the nearest monitor corner/edge across resolution or DPI changes, widget scaling, and transfer-tag height shifts.
 * **Auto-Proceeding Shutdown &amp; Logoff Upload Guard (Default On)**: Uses `ShutdownBlockReasonCreate` and `WM_QUERYENDSESSION` when pending local edits (`dirtyCount > 0`) exist, triggers an immediate `SC_SYNC_OUT` upload, shows live progress on the Windows shutdown screen, and automatically lifts the block and exits so Windows proceeds with shutdown as soon as uploads complete (while staying alive if you click Cancel).
 * **Instant Optimistic Pause/Resume &amp; Click-Through Controls**: Left-clicking opens **Pending &amp; Conflicted Files**; toggling **Pause Sync** / **Resume Sync** updates UI state immediately even when SMB port `445` is unreachable and aborts active COM sync via `QueryAbort`. Double-clicking opens `mobsync.exe` directly.
@@ -93,7 +93,7 @@ When working over VPNs, Windows automatically shifts redirected folders into **S
 
 ## Enterprise Deployment &amp; Silent Installation
 
-`SyncCrest-Setup-1.3.1.exe` supports unattended RMM/Intune/GPO deployment via silent CLI switches. By default, silent CLI switches configure machine-wide defaults under `HKLM\Software\SyncCrest` **without** overwriting existing per-user preferences in `HKCU\Software\SyncCrest` (pass `/USERPREFS` to write the current user key as well):
+`SyncCrest-Setup-1.4.0.exe` supports unattended RMM/Intune/GPO deployment via silent CLI switches. By default, silent CLI switches configure machine-wide defaults under `HKLM\Software\SyncCrest` **without** overwriting existing per-user preferences in `HKCU\Software\SyncCrest` (pass `/USERPREFS` to write the current user key as well):
 
 ### Silent Installer Switches
 
@@ -106,15 +106,15 @@ When working over VPNs, Windows automatically shifts redirected folders into **S
 | `/OPACITY=` | `0`–`100` | `62` | Sets backdrop pill opacity percentage. |
 | `/SCALE=` | `50`–`250` | `100` | Sets desktop widget scale percentage. |
 | `/LOCK` \| `/UNLOCK` | — | Unlocked | Locks or unlocks desktop widget dragging position. |
-| `/SHOWSPEED=` | `ON` \| `OFF` | `OFF` | Shows live transfer speed (`MB/s`) beneath the desktop widget label during sync. |
-| `/SHOWETA=` | `ON` \| `OFF` | `OFF` | Shows dynamic transfer ETA beneath the desktop widget label during sync. |
+| `/SHOWSPEED=` | `ON` \| `OFF` | `ON` | Shows live transfer speed (`MB/s`) beneath the desktop widget label during sync. |
+| `/SHOWETA=` | `ON` \| `OFF` | `ON` | Shows dynamic transfer ETA beneath the desktop widget label during sync. |
 | `/SHUTDOWNGUARD=` | `ON` \| `OFF` | `ON` | Enables or disables shutdown/logoff blocking while local files remain dirty. |
 | `/NOTIFICATIONS=` | `ON` \| `OFF` | `ON` | Enables or disables tray transition toast notifications. |
 | `/PATH=` | `<UNC Prefix>` | Auto-detect | Restricts monitoring to a specific UNC root (supports `%USERNAME%`, etc.). |
 | `/POLL=` | `2`–`60` | `5` | Sets base WMI poll interval in seconds (backs off automatically to `15`–`30s` when idle with COM events). |
 | `/CONFLICT=` | `LOG` \| `LATEST` \| `LOCAL` \| `REMOTE` \| `KEEPALL` | `LOG` | Sets COM sync conflict resolution policy (`LOG` defers to Sync Center). |
 | `/INSTANT-UPLOAD=` | `ON` \| `OFF` | `ON` | Enables real-time debounced local upload watcher (`SC_SYNC_OUT`). |
-| `/UPLOAD-DEBOUNCE=` | `1`–`30` | `3` | Wait window (seconds) after local file writes settle before uploading. |
+| `/UPLOAD-DEBOUNCE=` | `1`–`30` | `2` | Wait window (seconds) after local file writes settle before uploading. |
 | `/SYNC-CENTER-MANUAL=` | `ON` \| `OFF` | `ON` | Routes **Sync Now** through Windows Sync Center handler (`ISyncMgrControl`). |
 | `/CSC-SLOWLINK=` | `DEFAULT` \| `ALWAYS-OFFLINE` \| `DISABLED` \| `1`–`5000` | — | Configures `HKLM\...\NetCache\SlowLinkParams\*` latency threshold (`ms`). |
 | `/CSC-BGSYNC=` | `DEFAULT` \| `1`–`1440` | — | Configures `HKLM\...\NetCache\BackgroundSyncPeriodMin` interval (`min`). |
@@ -128,7 +128,7 @@ When working over VPNs, Windows automatically shifts redirected folders into **S
 **Example unattended enterprise install:**
 
 ```powershell
-SyncCrest-Setup-1.3.1.exe /S /DISPLAY=BOTH /BG=AUTO /SHUTDOWNGUARD=ON /NOTIFICATIONS=ON /CONFLICT=LATEST /POLL=5 /CSC-SLOWLINK=ALWAYS-OFFLINE /CSC-BGSYNC=5 /CSC-METERED=ALLOW
+SyncCrest-Setup-1.4.0.exe /S /DISPLAY=BOTH /BG=AUTO /SHUTDOWNGUARD=ON /NOTIFICATIONS=ON /CONFLICT=LATEST /POLL=5 /CSC-SLOWLINK=ALWAYS-OFFLINE /CSC-BGSYNC=5 /CSC-METERED=ALLOW
 ```
 
 ### Silent Uninstaller Switches (`Uninstall.exe`)
@@ -174,7 +174,7 @@ Query live Offline Files state directly from automation scripts, Intune remediat
 ```json
 {
   "app": "SyncCrest",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "state": "synced",
   "statusText": "Synced",
   "cscEnabled": true,
@@ -197,7 +197,7 @@ Query live Offline Files state directly from automation scripts, Intune remediat
   "smbHost": "fileserver",
   "smbRttMs": 14.2,
   "instantUploadOnEdit": true,
-  "uploadDebounceSeconds": 3,
+  "uploadDebounceSeconds": 2,
   "useSyncCenterForManualSync": true,
   "cscPolicy": {
     "slowLinkMode": "always_offline",
@@ -243,7 +243,7 @@ Outputs are generated into `dist/`:
 
 * `dist/SyncCrest.exe` — Main desktop &amp; tray monitor executable
 * `dist/Uninstall.exe` — Standalone GUI/silent uninstaller (`/S`, `/PURGE`, `/RESETCSCPOLICY`)
-* `dist/SyncCrest-Setup-1.3.1.exe` — Self-contained installer embedding a compressed MSZIP `.cab` payload extracted via `Cabinet.dll`
+* `dist/SyncCrest-Setup-1.4.0.exe` — Self-contained installer embedding a compressed MSZIP `.cab` payload extracted via `Cabinet.dll`
 
 ---
 
@@ -252,7 +252,7 @@ Outputs are generated into `dist/`:
 This repository includes [`.github/workflows/winget-release.yml`](.github/workflows/winget-release.yml), using `Komac` (with enforced `InstallerType: exe` and `ProductCode: SyncCrest` checks) to open pull requests to `microsoft/winget-pkgs` for `TylerHats.SyncCrest` whenever a full non-draft release is published (or via manual **Run workflow** dispatch):
 
 1. Create a classic GitHub Personal Access Token (`public_repo` scope) and store it as repository secret **`WINGET_TOKEN`**.
-2. Publish a full GitHub Release attaching `SyncCrest-Setup-<version>.exe` (or trigger the **Publish WinGet Package** workflow manually with a release tag such as `v1.3.1`).
+2. Publish a full GitHub Release attaching `SyncCrest-Setup-<version>.exe` (or trigger the **Publish WinGet Package** workflow manually with a release tag such as `v1.4.0`).
 
 *(If `WINGET_TOKEN` is not configured, the workflow logs a notice and exits cleanly without failing the release.)*
 
