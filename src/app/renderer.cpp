@@ -136,7 +136,12 @@ uint32_t LerpArgb(uint32_t a, uint32_t b, float t) {
     auto lerpByte = [a, b, t](int shift) -> uint32_t {
         float c0 = static_cast<float>((a >> shift) & 0xFF);
         float c1 = static_cast<float>((b >> shift) & 0xFF);
+        int i0 = static_cast<int>(c0);
+        int i1 = static_cast<int>(c1);
         int v = static_cast<int>(std::lround(c0 + (c1 - c0) * t));
+        if (v == i0 && i0 != i1 && t > 0.0f) {
+            v += (i1 > i0) ? 1 : -1;
+        }
         return static_cast<uint32_t>((std::max)(0, (std::min)(255, v))) << shift;
     };
     return lerpByte(24) | lerpByte(16) | lerpByte(8) | lerpByte(0);

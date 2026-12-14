@@ -93,7 +93,7 @@ When working over VPNs, Windows automatically shifts redirected folders into **S
 
 ## Enterprise Deployment &amp; Silent Installation
 
-`SyncCrest-Setup-1.4.0.exe` supports unattended RMM/Intune/GPO deployment via silent CLI switches. By default, silent CLI switches configure machine-wide defaults under `HKLM\Software\SyncCrest` **without** overwriting existing per-user preferences in `HKCU\Software\SyncCrest` (pass `/USERPREFS` to write the current user key as well):
+`SyncCrest-Setup-1.4.1.exe` supports unattended RMM/Intune/GPO deployment via silent CLI switches. By default, silent CLI switches configure machine-wide defaults under `HKLM\Software\SyncCrest` **without** overwriting existing per-user preferences in `HKCU\Software\SyncCrest` (pass `/USERPREFS` to write the current user key as well):
 
 ### Silent Installer Switches
 
@@ -128,7 +128,7 @@ When working over VPNs, Windows automatically shifts redirected folders into **S
 **Example unattended enterprise install:**
 
 ```powershell
-SyncCrest-Setup-1.4.0.exe /S /DISPLAY=BOTH /BG=AUTO /SHUTDOWNGUARD=ON /NOTIFICATIONS=ON /CONFLICT=LATEST /POLL=5 /CSC-SLOWLINK=ALWAYS-OFFLINE /CSC-BGSYNC=5 /CSC-METERED=ALLOW
+SyncCrest-Setup-1.4.1.exe /S /DISPLAY=BOTH /BG=AUTO /SHUTDOWNGUARD=ON /NOTIFICATIONS=ON /CONFLICT=LATEST /POLL=5 /CSC-SLOWLINK=ALWAYS-OFFLINE /CSC-BGSYNC=5 /CSC-METERED=ALLOW
 ```
 
 ### Silent Uninstaller Switches (`Uninstall.exe`)
@@ -174,7 +174,7 @@ Query live Offline Files state directly from automation scripts, Intune remediat
 ```json
 {
   "app": "SyncCrest",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "state": "synced",
   "statusText": "Synced",
   "cscEnabled": true,
@@ -243,7 +243,7 @@ Outputs are generated into `dist/`:
 
 * `dist/SyncCrest.exe` — Main desktop &amp; tray monitor executable
 * `dist/Uninstall.exe` — Standalone GUI/silent uninstaller (`/S`, `/PURGE`, `/RESETCSCPOLICY`)
-* `dist/SyncCrest-Setup-1.4.0.exe` — Self-contained installer embedding a compressed MSZIP `.cab` payload extracted via `Cabinet.dll`
+* `dist/SyncCrest-Setup-1.4.1.exe` — Self-contained installer embedding a compressed MSZIP `.cab` payload extracted via `Cabinet.dll`
 
 ---
 
@@ -252,7 +252,7 @@ Outputs are generated into `dist/`:
 This repository includes [`.github/workflows/winget-release.yml`](.github/workflows/winget-release.yml), using `Komac` (with enforced `InstallerType: exe` and `ProductCode: SyncCrest` checks) to open pull requests to `microsoft/winget-pkgs` for `TylerHats.SyncCrest` whenever a full non-draft release is published (or via manual **Run workflow** dispatch):
 
 1. Create a classic GitHub Personal Access Token (`public_repo` scope) and store it as repository secret **`WINGET_TOKEN`**.
-2. Publish a full GitHub Release attaching `SyncCrest-Setup-<version>.exe` (or trigger the **Publish WinGet Package** workflow manually with a release tag such as `v1.4.0`).
+2. Publish a full GitHub Release attaching `SyncCrest-Setup-<version>.exe` (or trigger the **Publish WinGet Package** workflow manually with a release tag such as `v1.4.1`).
 
 *(If `WINGET_TOKEN` is not configured, the workflow logs a notice and exits cleanly without failing the release.)*
 

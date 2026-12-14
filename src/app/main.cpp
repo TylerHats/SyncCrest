@@ -748,7 +748,7 @@ void ApplyDisplayModeVisibility() {
         if (!IsWindowVisible(g_app.hwnd)) {
             ShowWindow(g_app.hwnd, SW_SHOWNOACTIVATE);
         }
-        SetTimer(g_app.hwnd, IDT_ZORDER_GUARD, 2500, nullptr);
+        SetTimer(g_app.hwnd, IDT_ZORDER_GUARD, 5000, nullptr);
         RenderNow(true);
         EnforceDesktopZOrder();
     } else {
@@ -813,6 +813,7 @@ std::vector<SyncActivityEntry> CurrentActivityEntries() {
 }
 
 void ApplySnapshotToAnimationTargets(const SyncSnapshot &snap) {
+    RenderFrameState prevFrame = g_app.curFrame;
     g_app.latestSnap = snap;
     g_app.targetLeftFill = snap.leftFill;
     g_app.targetRightFill = snap.rightFill;
@@ -838,23 +839,40 @@ void ApplySnapshotToAnimationTargets(const SyncSnapshot &snap) {
         UpdateActivityLogDialog(g_app.activityHwnd, CurrentActivityEntries());
     }
 
-    EnsureAnimTimer();
-    RenderNow(posUpdated);
+    bool animNeeded = (std::fabs(g_app.targetLeftFill - g_app.curFrame.leftFill) >= 0.004f) ||
+                      (std::fabs(g_app.targetRightFill - g_app.curFrame.rightFill) >= 0.004f) ||
+                      (g_app.targetColor != g_app.curFrame.arcColorArgb);
+    bool frameChanged = posUpdated ||
+                        (g_app.curFrame.isPaused != prevFrame.isPaused) ||
+                        (g_app.curFrame.hasConflicts != prevFrame.hasConflicts) ||
+                        (g_app.curFrame.conflictCount != prevFrame.conflictCount) ||
+                        (g_app.curFrame.statusText != prevFrame.statusText) ||
+                        (g_app.curFrame.transferTagText != prevFrame.transferTagText);
+
+    if (animNeeded) {
+        EnsureAnimTimer();
+    }
+    if (frameChanged || animNeeded) {
+        RenderNow(posUpdated);
+    }
 }
 
 void StepAnimation() {
     const float kRate = 0.24f;
     g_app.curFrame.leftFill += (g_app.targetLeftFill - g_app.curFrame.leftFill) * kRate;
     g_app.curFrame.rightFill += (g_app.targetRightFill - g_app.curFrame.rightFill) * kRate;
+    uint32_t prevColor = g_app.curFrame.arcColorArgb;
     g_app.curFrame.arcColorArgb =
         LerpArgb(g_app.curFrame.arcColorArgb, g_app.targetColor, 0.28f);
 
     bool leftDone = std::fabs(g_app.targetLeftFill - g_app.curFrame.leftFill) < 0.004f;
     bool rightDone = std::fabs(g_app.targetRightFill - g_app.curFrame.rightFill) < 0.004f;
-    bool colorDone = (g_app.curFrame.arcColorArgb == g_app.targetColor);
+    bool colorDone = (g_app.curFrame.arcColorArgb == g_app.targetColor) ||
+                     (g_app.curFrame.arcColorArgb == prevColor);
 
     if (leftDone) g_app.curFrame.leftFill = g_app.targetLeftFill;
     if (rightDone) g_app.curFrame.rightFill = g_app.targetRightFill;
+    if (colorDone) g_app.curFrame.arcColorArgb = g_app.targetColor;
 
     RenderNow(false);
 
@@ -1517,7 +1535,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
             if (g_app.settings.displayMode != DISPLAY_TRAY) {
-                SetTimer(hwnd, IDT_ZORDER_GUARD, 2500, nullptr);
+                SetTimer(hwnd, IDT_ZORDER_GUARD, 5000, nullptr);
             }
 
             if (g_app.demoMode) {

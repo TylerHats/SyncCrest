@@ -45,6 +45,8 @@ struct SyncRawMetrics {
     bool isPaused = false;
     int syncItemsCompleted = 0;
     int syncItemsTotal = 0;
+    int syncDirection = 0;  // 0=none, 1=upload, 2=download
+    int64_t estimatedInFlightBytes = 0;
     double syncElapsedSec = 0.0;
     bool showCount = true;
 };
@@ -167,9 +169,15 @@ inline float ComputeUploadRightFill(const SyncRawMetrics &m, PeakTracker &peaks)
         peaks.peakLocalDirtyBytes = m.localDirtyBytes;
     }
 
+    int64_t effectiveDirtyBytes = m.localDirtyBytes;
+    if (m.localDirtyBytes > 0 && m.estimatedInFlightBytes > 0) {
+        int64_t minRemaining = (std::max<int64_t>)(1, m.localDirtyBytes / 12);
+        effectiveDirtyBytes = (std::max)(minRemaining, m.localDirtyBytes - m.estimatedInFlightBytes);
+    }
+
     double ratioRemaining = 1.0;
-    if (peaks.peakLocalDirtyBytes > 0 && m.localDirtyBytes > 0) {
-        ratioRemaining = static_cast<double>(m.localDirtyBytes) /
+    if (peaks.peakLocalDirtyBytes > 0 && effectiveDirtyBytes > 0) {
+        ratioRemaining = static_cast<double>(effectiveDirtyBytes) /
                          static_cast<double>(peaks.peakLocalDirtyBytes);
     } else {
         ratioRemaining = static_cast<double>((std::max)(1, m.dirtyCount)) /
@@ -219,19 +227,26 @@ inline VisualComputation ComputeVisualMetrics(const SyncRawMetrics &m, PeakTrack
     }
 
     // 1. UPLOADING / PENDING LOCAL CHANGES (RED)
-    if (m.dirtyCount > 0 || m.localDirtyBytes > 0) {
+    const bool activeUploadSync = (m.syncRunning && m.syncDirection == 1);
+    if (m.dirtyCount > 0 || m.localDirtyBytes > 0 || activeUploadSync) {
         peaks.ResetDownload();
         out.state = SyncVisualState::Uploading;
         out.leftFill = 1.0f;
-        out.rightFill = ComputeUploadRightFill(m, peaks);
+        out.rightFill = (m.dirtyCount > 0 || m.localDirtyBytes > 0)
+                            ? ComputeUploadRightFill(m, peaks)
+                            : 0.85f;
 
-        int displayCount = m.dirtyCount > 0 ? m.dirtyCount : 1;
-        if (m.serverReachable) {
-            out.statusText = m.showCount ? (L"Uploading (" + std::to_wstring(displayCount) + L")")
-                                         : L"Uploading";
+        if (m.dirtyCount > 0 || m.localDirtyBytes > 0) {
+            int displayCount = m.dirtyCount > 0 ? m.dirtyCount : 1;
+            if (m.serverReachable || activeUploadSync) {
+                out.statusText = m.showCount ? (L"Uploading (" + std::to_wstring(displayCount) + L")")
+                                             : L"Uploading";
+            } else {
+                out.statusText = m.showCount ? (L"Offline (" + std::to_wstring(displayCount) + L")")
+                                             : L"Pending Upload";
+            }
         } else {
-            out.statusText = m.showCount ? (L"Offline (" + std::to_wstring(displayCount) + L")")
-                                         : L"Pending Upload";
+            out.statusText = L"Finishing upload...";
         }
         return out;
     }
@@ -257,9 +272,15 @@ inline VisualComputation ComputeVisualMetrics(const SyncRawMetrics &m, PeakTrack
             peaks.peakSparseCount = m.sparseCount;
         }
 
+        int64_t effectiveRemoteDirty = m.remoteDirtyBytes;
+        if (m.remoteDirtyBytes > 0 && m.estimatedInFlightBytes > 0) {
+            int64_t minRem = (std::max<int64_t>)(1, m.remoteDirtyBytes / 12);
+            effectiveRemoteDirty = (std::max)(minRem, m.remoteDirtyBytes - m.estimatedInFlightBytes);
+        }
+
         float left = 0.15f;
-        if (peaks.peakRemoteDirtyBytes > 0 && m.remoteDirtyBytes > 0) {
-            double rem = static_cast<double>(m.remoteDirtyBytes) /
+        if (peaks.peakRemoteDirtyBytes > 0 && effectiveRemoteDirty > 0) {
+            double rem = static_cast<double>(effectiveRemoteDirty) /
                          static_cast<double>(peaks.peakRemoteDirtyBytes);
             left = ClampFloat(static_cast<float>(1.0 - rem), 0.12f, 0.90f);
         } else if (peaks.peakSparseCount > 0 && m.sparseCount > 0) {
@@ -292,6 +313,9 @@ inline VisualComputation ComputeVisualMetrics(const SyncRawMetrics &m, PeakTrack
         if (m.showCount && pendingDlCount > 0) {
             out.statusText = (m.manualSyncRunning ? L"Syncing (" : L"Catching up (") +
                              std::to_wstring(pendingDlCount) + L")";
+        } else if (m.showCount && m.syncRunning && m.syncItemsCompleted > 0) {
+            out.statusText = (m.manualSyncRunning ? L"Syncing (" : L"Catching up (") +
+                             std::to_wstring(m.syncItemsCompleted) + L" done)";
         } else {
             out.statusText = m.manualSyncRunning ? L"Syncing..." : L"Catching up...";
         }
@@ -501,9 +525,11 @@ struct TransferRateEstimator {
     TransferEstimate UpdateWithProgress(int dir, int64_t remainingBytes,
                                         int64_t transferredBytesTotal, uint64_t nowTickMs,
                                         int itemsCompleted = 0, int itemsTotal = 0,
-                                        double elapsedSec = 0.0) {
+                                        double elapsedSec = 0.0,
+                                        double liveSmbBytesPerSec = 0.0) {
         if (dir == 0 ||
-            (remainingBytes <= 0 && transferredBytesTotal <= 0 && itemsTotal <= 0)) {
+            (remainingBytes <= 0 && transferredBytesTotal <= 0 && itemsTotal <= 0 &&
+             liveSmbBytesPerSec <= 0.0)) {
             Reset();
             return TransferEstimate{};
         }
@@ -514,13 +540,14 @@ struct TransferRateEstimator {
             prevBytes = remainingBytes;
             prevTransferredBytes = transferredBytesTotal;
             prevTickMs = nowTickMs;
-            ewmaBytesPerSec = 0.0;
-            return {0.0, ComputeEta(remainingBytes, itemsCompleted, itemsTotal, elapsedSec)};
+            ewmaBytesPerSec = (liveSmbBytesPerSec > 512.0) ? liveSmbBytesPerSec : 0.0;
+            return {ewmaBytesPerSec,
+                    ComputeEta(remainingBytes, itemsCompleted, itemsTotal, elapsedSec)};
         }
 
         if (nowTickMs > prevTickMs) {
             double dt = static_cast<double>(nowTickMs - prevTickMs) / 1000.0;
-            if (dt >= 0.35) {
+            if (dt >= 0.25) {
                 int64_t deltaRem = (prevBytes > 0 && remainingBytes >= 0 &&
                                     prevBytes > remainingBytes)
                                        ? (prevBytes - remainingBytes)
@@ -529,7 +556,13 @@ struct TransferRateEstimator {
                                         ? (transferredBytesTotal - prevTransferredBytes)
                                         : 0;
                 int64_t delta = (std::max)(deltaRem, deltaXfer);
-                AccumulateRateSample(delta, dt);
+                if (liveSmbBytesPerSec > 512.0) {
+                    ewmaBytesPerSec = (ewmaBytesPerSec <= 0.0)
+                                          ? liveSmbBytesPerSec
+                                          : (0.45 * liveSmbBytesPerSec + 0.55 * ewmaBytesPerSec);
+                } else {
+                    AccumulateRateSample(delta, dt);
+                }
                 prevBytes = remainingBytes;
                 prevTransferredBytes = transferredBytesTotal;
                 prevTickMs = nowTickMs;

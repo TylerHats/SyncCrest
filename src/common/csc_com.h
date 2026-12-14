@@ -36,6 +36,28 @@ constexpr DWORD SC_ITEM_QUERY_LOCALDIRTYBYTECOUNT = 0x00000004u;
 constexpr DWORD SC_ITEM_QUERY_REMOTEDIRTYBYTECOUNT = 0x00000008u;
 constexpr DWORD SC_ITEM_QUERY_INCLUDETRANSPARENTCACHE = 0x00000010u;
 
+// EnumItemsEx flags and item filter bitmasks from Windows SDK cscobj.h
+constexpr DWORD SC_ENUM_FLAT = 0x00000001u;
+constexpr DWORD SC_ENUM_FLAT_FILESONLY = 0x00000002u;
+
+constexpr ULONGLONG SC_FILTER_MODIFIED_DATA = 0x00000001ULL;
+constexpr ULONGLONG SC_FILTER_MODIFIED_ATTRIBUTES = 0x00000002ULL;
+constexpr ULONGLONG SC_FILTER_MODIFIED = 0x00000004ULL;
+constexpr ULONGLONG SC_FILTER_CREATED = 0x00000008ULL;
+constexpr ULONGLONG SC_FILTER_DELETED = 0x00000010ULL;
+constexpr ULONGLONG SC_FILTER_DIRTY = 0x00000020ULL;
+constexpr ULONGLONG SC_FILTER_SPARSE = 0x00000040ULL;
+constexpr ULONGLONG SC_FILTER_FILE = 0x00000080ULL;
+constexpr ULONGLONG SC_FILTER_DIRECTORY = 0x00000100ULL;
+constexpr ULONGLONG SC_FILTER_PINNED_USER = 0x00000200ULL;
+constexpr ULONGLONG SC_FILTER_PINNED_OTHERS = 0x00000400ULL;
+constexpr ULONGLONG SC_FILTER_PINNED_COMPUTER = 0x00000800ULL;
+constexpr ULONGLONG SC_FILTER_PINNED = 0x00001000ULL;
+constexpr ULONGLONG SC_FILTER_GHOST = 0x00002000ULL;
+constexpr ULONGLONG SC_FILTER_SUSPENDED = 0x00004000ULL;
+constexpr ULONGLONG SC_FILTER_OFFLINE = 0x00008000ULL;
+constexpr ULONGLONG SC_FILTER_ONLINE = 0x00010000ULL;
+
 // Item copy & item type constants from Windows SDK cscobj.h
 constexpr DWORD SC_ITEM_COPY_LOCAL = 0u;
 constexpr DWORD SC_ITEM_COPY_REMOTE = 1u;
@@ -110,6 +132,10 @@ constexpr IID IID_IOfflineFilesConnectionInfoCompat = {
 constexpr IID IID_IOfflineFilesFileSysInfoCompat = {
     0xBC1A163F, 0x7BFD, 0x4D88, {0x9C, 0x66, 0x96, 0xEA, 0x9A, 0x6A, 0x3D, 0x6B}};
 
+// {F4B5A26C-DC05-4F20-ADA4-551F1077BE5C}
+constexpr IID IID_IOfflineFilesItemFilterCompat = {
+    0xF4B5A26C, 0xDC05, 0x4F20, {0xAD, 0xA4, 0x55, 0x1F, 0x10, 0x77, 0xBE, 0x5C}};
+
 struct IOfflineFilesItemCompat : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetItemType(OFFLINEFILES_ITEM_TYPE *pItemType) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetPath(LPWSTR *ppszPath) = 0;
@@ -131,13 +157,26 @@ struct IEnumOfflineFilesItemsCompat : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Clone(IEnumOfflineFilesItemsCompat **ppenum) = 0;
 };
 
+struct IOfflineFilesItemFilterCompat : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetFilterFlags(
+        ULONGLONG *pullFlags, ULONGLONG *pullMask) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTimeFilter(
+        FILETIME *pftTime, BOOL *pbEvalTimeOfDay,
+        OFFLINEFILES_ITEM_TIME *pTimeType, OFFLINEFILES_COMPARE *pCompare) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPatternFilter(
+        LPWSTR pszPattern, ULONG cchPattern) = 0;
+};
+
 struct IOfflineFilesItemContainerCompat : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE EnumItems(
         DWORD dwQueryFlags, IEnumOfflineFilesItemsCompat **ppenum) = 0;
     virtual HRESULT STDMETHODCALLTYPE EnumItemsEx(
-        void *pIncludeFileFilter, void *pIncludeDirFilter,
-        void *pExcludeFileFilter, void *pExcludeDirFilter,
-        DWORD dwQueryFlags, IEnumOfflineFilesItemsCompat **ppenum) = 0;
+        IOfflineFilesItemFilterCompat *pIncludeFileFilter,
+        IOfflineFilesItemFilterCompat *pIncludeDirFilter,
+        IOfflineFilesItemFilterCompat *pExcludeFileFilter,
+        IOfflineFilesItemFilterCompat *pExcludeDirFilter,
+        DWORD dwEnumFlags, DWORD dwQueryFlags,
+        IEnumOfflineFilesItemsCompat **ppenum) = 0;
 };
 
 struct IOfflineFilesPinInfoCompat : public IUnknown {

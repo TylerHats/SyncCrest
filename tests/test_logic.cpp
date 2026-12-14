@@ -395,6 +395,50 @@ static void TestCatchingUpCountsAndProgressRate() {
     auto c4 = ComputeVisualMetrics(m, peaks);
     assert(c4.statusText == L"Catching up...");
 
+    // Processed count shown when CSC leaves itemsTotal unset (total <= completed)
+    m.syncItemsTotal = 0;
+    m.syncItemsCompleted = 3;
+    auto c5 = ComputeVisualMetrics(m, peaks);
+    assert(c5.state == SyncVisualState::CatchingUp);
+    assert(c5.statusText == L"Catching up (3 done)");
+
+    // Active upload with 0 dirty items left stays Uploading (never flashes CatchingUp)
+    SyncRawMetrics u{};
+    u.cscEnabled = true;
+    u.cscActive = true;
+    u.totalItems = 10;
+    u.serverReachable = true;
+    u.syncRunning = true;
+    u.syncDirection = 1;
+    auto uFin = ComputeVisualMetrics(u, peaks);
+    assert(uFin.state == SyncVisualState::Uploading);
+    assert(uFin.statusText == L"Finishing upload...");
+
+    // Single-file in-flight bytes advance upload rightFill smoothly
+    PeakTracker uPeaks;
+    SyncRawMetrics u1{};
+    u1.cscEnabled = true;
+    u1.cscActive = true;
+    u1.totalItems = 10;
+    u1.serverReachable = true;
+    u1.dirtyCount = 1;
+    u1.localDirtyBytes = 10LL * 1024 * 1024;
+    auto uf0 = ComputeVisualMetrics(u1, uPeaks);
+    u1.estimatedInFlightBytes = 5LL * 1024 * 1024;
+    auto uf1 = ComputeVisualMetrics(u1, uPeaks);
+    assert(uf1.rightFill > uf0.rightFill);
+    assert(std::fabs(uf1.rightFill - 0.5f) < 1e-3f);
+
+    // Live SMB PDH throughput yields instant rate + countdown ETA mid-file
+    TransferRateEstimator liveEst;
+    auto l0 = liveEst.UpdateWithProgress(1, 20LL * 1024 * 1024, 0, 1000, 0, 1, 0.0,
+                                           2.0 * 1024 * 1024);
+    assert(l0.bytesPerSec > 1.9 * 1024 * 1024 && l0.bytesPerSec < 2.1 * 1024 * 1024);
+    assert(l0.etaSeconds > 9.9 && l0.etaSeconds < 10.1);
+    auto l1 = liveEst.UpdateWithProgress(1, 16LL * 1024 * 1024, 0, 2000, 0, 1, 1.0,
+                                           2.0 * 1024 * 1024);
+    assert(l1.etaSeconds > 7.9 && l1.etaSeconds < 8.1);
+
     // Progress estimator when CSC leaves remainingBytes == 0 during pulls
     TransferRateEstimator est;
     auto p0 = est.UpdateWithProgress(2, 0, 0, 1000, 0, 4, 0.0);

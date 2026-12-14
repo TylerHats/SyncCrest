@@ -37,6 +37,11 @@ struct PendingResolveJob {
     int policy = CONFLICT_LOG;
 };
 
+struct RecentPathEntry {
+    std::wstring path;
+    ULONGLONG tick = 0;
+};
+
 struct SyncActivityEntry {
     SYSTEMTIME timestamp{};
     std::wstring trigger;
@@ -130,6 +135,8 @@ private:
     void OnComSyncEnd(HRESULT hrResult, bool isBackground = false);
     void OnComSyncProgress(int completed, int total, LPCWSTR currentFile);
     void OnComSyncBytesCompleted(int64_t deltaBytes);
+    void OnComSyncItemBytesCompleted(LPCWSTR pszFile, int64_t reportedBytes);
+    void RecordRecentDownloadPathLocked(const std::wstring &path);
     bool ShouldAcceptEventsSinkProgress() const;
     void OnLocalFileTouched(LPCWSTR path);
     void RecordActivityLocked(const std::wstring &trigger, DWORD durationMs, DWORD errorCode,
@@ -146,8 +153,12 @@ private:
     std::vector<std::wstring> watchRoots_;
     std::vector<std::wstring> pendingEditPaths_;
     std::vector<std::wstring> targetedUploadPaths_;
+    std::vector<std::wstring> testedCr5Paths_;
+    std::vector<RecentPathEntry> recentDownloadPaths_;
+    std::vector<PendingFileItem> preSyncSizeHints_;
     std::vector<SyncActivityEntry> activityLog_;
     std::vector<std::wstring> cachedPinnedRoots_;
+    int cachedTotalItems_ = 0;
     std::wstring pendingSyncTrigger_;
     std::wstring deferredSyncTrigger_;
     ULONGLONG deferredSyncArmedTick_ = 0;
@@ -177,6 +188,10 @@ private:
     volatile LONG forceCheckSync_ = 0;
     volatile LONG forceProbe_ = 1;
     volatile LONG forceFullScan_ = 1;
+    volatile LONG postSyncScanNeeded_ = 0;
+    volatile LONG postUploadCatchUpNeeded_ = 0;
+    volatile LONG comEventDirty_ = 1;
+    volatile LONG syncDirection_ = 0;  // 0=none, 1=upload, 2=download
     volatile LONG watchSuspended_ = 0;
     volatile LONG comItemsCompleted_ = 0;
     volatile LONG comItemsTotal_ = 0;
