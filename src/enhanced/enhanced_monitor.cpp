@@ -69,18 +69,14 @@ bool EnhancedSyncMonitor::Start(HWND notifyHwnd, const AppSettings &initialSetti
     if (!initialSettings.enhancedRootPath.empty()) {
         cfApi_.ConnectSyncRoot(
             initialSettings.enhancedRootPath,
-            [this](const std::wstring &path, const std::string &identityUtf8) {
-                if (identityUtf8.empty() || path.empty()) return;
-                AppSettings cfg;
-                core::TunnelProfile prof;
-                EnterCriticalSection(&cs_);
-                cfg = settings_;
-                prof = snapshot_.activeTunnelProfile;
-                LeaveCriticalSection(&cs_);
-                if (!cfg.folderPairs.empty() && client_.IsConnected()) {
-                    client_.DownloadFile(WToU8(cfg.folderPairs.front().remoteShareId),
-                                         identityUtf8, path, 0, prof, nullptr);
-                }
+            [this](const std::string &identityUtf8, uint64_t offset, uint64_t length,
+                   std::vector<uint8_t> &outData) -> bool {
+                size_t nl = identityUtf8.find('\n');
+                if (nl == std::string::npos || !client_.IsConnected()) return false;
+                std::string shareId = identityUtf8.substr(0, nl);
+                std::string relPath = identityUtf8.substr(nl + 1);
+                return client_.FetchChunkBytes(shareId, relPath, offset,
+                                               static_cast<uint32_t>(length), outData);
             });
     }
     workerThread_ = CreateThread(nullptr, 0, WorkerThreadProc, this, 0, nullptr);
@@ -298,10 +294,21 @@ void EnhancedSyncMonitor::RunWatchLoop() {
                     DWORD attr = GetFileAttributesW(full.c_str());
                     if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
                         EnterCriticalSection(&cs_);
-                        dirtyFiles_[full] = nowTick;
-                        snapshot_.dirtyCount = static_cast<int>(dirtyFiles_.size());
+                        bool suppress = false;
+                        auto rIt = recentDownloads_.find(full);
+                        if (rIt != recentDownloads_.end()) {
+                            if (nowTick - rIt->second < 4000ULL) {
+                                suppress = true;
+                            } else {
+                                recentDownloads_.erase(rIt);
+                            }
+                        }
+                        if (!suppress) {
+                            dirtyFiles_[full] = nowTick;
+                            snapshot_.dirtyCount = static_cast<int>(dirtyFiles_.size());
+                        }
                         LeaveCriticalSection(&cs_);
-                        anyAdded = true;
+                        if (!suppress) anyAdded = true;
                     }
                 }
                 if (fni->NextEntryOffset == 0) break;
@@ -347,7 +354,14 @@ void EnhancedSyncMonitor::ProcessDirtyUploads(const AppSettings &cfg,
             std::wstring relW = localFile.substr(pair.localPath.size());
             if (!relW.empty() && relW.front() == L'\\') relW.erase(relW.begin());
             for (wchar_t &c : relW) if (c == L'\\') c = L'/';
-            bool ok = client_.UploadFile(WToU8(pair.remoteShareId), WToU8(relW),
+            std::string remoteRel = WToU8(relW);
+            if (!pair.remoteSubpath.empty()) {
+                std::string sub = WToU8(pair.remoteSubpath);
+                for (char &c : sub) if (c == '\\') c = '/';
+                while (!sub.empty() && sub.back() == '/') sub.pop_back();
+                if (!sub.empty()) remoteRel = sub + "/" + remoteRel;
+            }
+            bool ok = client_.UploadFile(WToU8(pair.remoteShareId), remoteRel,
                                          localFile, profile, nullptr);
             if (ok) {
                 cfApi_.MarkInSync(localFile);
@@ -487,10 +501,25 @@ void EnhancedSyncMonitor::RunLoop() {
             ULONGLONG rateStart = GetTickCount64();
             uint64_t xferTotal = 0;
 
+            std::string subPrefix = WToU8(pair.remoteSubpath);
+            for (char &c : subPrefix) if (c == '\\') c = '/';
+            while (!subPrefix.empty() && subPrefix.back() == '/') subPrefix.pop_back();
+            std::string subPrefixSlash = subPrefix.empty() ? "" : (subPrefix + "/");
+
             for (const auto &e : entries) {
                 if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) break;
                 if (e.deleted) continue;
-                std::wstring relW = U8ToW(e.relPath);
+
+                std::string localRelU8 = e.relPath;
+                if (!subPrefix.empty()) {
+                    if (e.relPath.size() <= subPrefixSlash.size() ||
+                        e.relPath.compare(0, subPrefixSlash.size(), subPrefixSlash) != 0) {
+                        continue;
+                    }
+                    localRelU8 = e.relPath.substr(subPrefixSlash.size());
+                }
+
+                std::wstring relW = U8ToW(localRelU8);
                 for (wchar_t &c : relW) if (c == L'/') c = L'\\';
                 std::wstring fullLocal = pair.localPath;
                 if (!fullLocal.empty() && fullLocal.back() != L'\\') fullLocal.push_back(L'\\');
@@ -501,12 +530,45 @@ void EnhancedSyncMonitor::RunLoop() {
                     continue;
                 }
 
-                DWORD attr = GetFileAttributesW(fullLocal.c_str());
-                if (attr == INVALID_FILE_ATTRIBUTES) {
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                bool exists = GetFileAttributesExW(fullLocal.c_str(), GetFileExInfoStandard, &fad) != FALSE;
+                bool shouldDownload = !exists;
+                if (exists && pair.hydrationPolicy == HYDRATE_KEEP_LOCAL) {
+                    ULARGE_INTEGER uli{};
+                    uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+                    uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+                    constexpr uint64_t kEpochDiff = 116444736000000000ULL;
+                    int64_t localMs = uli.QuadPart >= kEpochDiff
+                                          ? static_cast<int64_t>((uli.QuadPart - kEpochDiff) / 10000ULL)
+                                          : 0;
+                    uint64_t localSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+                    if (e.mtimeUnixMs > localMs + 2000 || (e.mtimeUnixMs >= localMs && e.size != localSize)) {
+                        EnterCriticalSection(&cs_);
+                        bool isDirty = (dirtyFiles_.find(fullLocal) != dirtyFiles_.end());
+                        if (isDirty) {
+                            PendingFileItem ci;
+                            ci.path = fullLocal;
+                            ci.kind = PendingItemKind::Conflict;
+                            ci.bytes = static_cast<int64_t>(e.size);
+                            ci.detail = L"Modified Both";
+                            snapshot_.pendingItems.push_back(std::move(ci));
+                            snapshot_.conflictCount = static_cast<int>(snapshot_.pendingItems.size());
+                            snapshot_.hasConflicts = true;
+                        }
+                        LeaveCriticalSection(&cs_);
+                        shouldDownload = !isDirty;
+                    }
+                }
+
+                if (shouldDownload) {
                     EnsureDirs(fullLocal);
-                    if (pair.hydrationPolicy == HYDRATE_ON_DEMAND) {
+                    EnterCriticalSection(&cs_);
+                    recentDownloads_[fullLocal] = GetTickCount64();
+                    LeaveCriticalSection(&cs_);
+                    if (pair.hydrationPolicy == HYDRATE_ON_DEMAND && !exists) {
+                        std::string identity = shareId + "\n" + e.relPath;
                         cfApi_.CreatePlaceholderFile(pair.localPath, relW, e.size,
-                                                     e.mtimeUnixMs, false, e.relPath);
+                                                     e.mtimeUnixMs, false, identity);
                     } else {
                         client_.DownloadFile(
                             shareId, e.relPath, fullLocal, e.size, profile,
@@ -523,6 +585,9 @@ void EnhancedSyncMonitor::RunLoop() {
                                 PostUiUpdate();
                             });
                     }
+                    EnterCriticalSection(&cs_);
+                    recentDownloads_[fullLocal] = GetTickCount64();
+                    LeaveCriticalSection(&cs_);
                 }
                 if (remaining > 0) --remaining;
                 remBytes = remBytes > e.size ? (remBytes - e.size) : 0;

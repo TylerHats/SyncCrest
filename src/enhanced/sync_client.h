@@ -61,6 +61,9 @@ public:
     bool ListShares(std::vector<ServerShareSummary> &outShares);
     bool GetTreeDelta(const std::string &shareId, uint64_t sinceSeq,
                       std::vector<RemoteDeltaEntry> &outEntries, uint64_t &outCursor);
+    bool FetchChunkBytes(const std::string &shareId, const std::string &relPath,
+                         uint64_t offset, uint32_t length,
+                         std::vector<uint8_t> &outBytes);
     bool DownloadFile(const std::string &shareId, const std::string &relPath,
                       const std::wstring &destPath, uint64_t expectedSize,
                       const core::TunnelProfile &profile, BytesProgressCb onProgress);

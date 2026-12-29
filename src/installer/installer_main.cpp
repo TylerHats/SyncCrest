@@ -14,6 +14,7 @@
 #include <shlguid.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <wincrypt.h>
 #include <wchar.h>
 #include <fdi.h>
 
@@ -506,7 +507,8 @@ void ApplyCliDefaultsToRegistry(const InstallOptions &opts) {
     }
 }
 
-bool LaunchViaExplorerShellExecute(const std::wstring &exePath, const std::wstring &workDir) {
+bool LaunchViaExplorerShellExecute(const std::wstring &exePath, const std::wstring &workDir,
+                                   const std::wstring &args = L"") {
     IShellWindows *shellWindows = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
                                   IID_IShellWindows, reinterpret_cast<void **>(&shellWindows));
@@ -548,6 +550,7 @@ bool LaunchViaExplorerShellExecute(const std::wstring &exePath, const std::wstri
                                         IID_IShellDispatch2, reinterpret_cast<void **>(&sd2))) &&
                                     sd2) {
                                     BSTR bstrExe = SysAllocString(exePath.c_str());
+                                    BSTR bstrArgs = args.empty() ? nullptr : SysAllocString(args.c_str());
                                     BSTR bstrDir = SysAllocString(workDir.c_str());
                                     BSTR bstrOp = SysAllocString(L"open");
                                     VARIANT vArgs, vDir, vOp, vShow;
@@ -555,6 +558,10 @@ bool LaunchViaExplorerShellExecute(const std::wstring &exePath, const std::wstri
                                     VariantInit(&vDir);
                                     VariantInit(&vOp);
                                     VariantInit(&vShow);
+                                    if (bstrArgs) {
+                                        vArgs.vt = VT_BSTR;
+                                        vArgs.bstrVal = bstrArgs;
+                                    }
                                     if (bstrDir) {
                                         vDir.vt = VT_BSTR;
                                         vDir.bstrVal = bstrDir;
@@ -598,9 +605,10 @@ bool LaunchViaExplorerShellExecute(const std::wstring &exePath, const std::wstri
     return launched;
 }
 
-bool LaunchDeElevatedAsInteractiveUser(const std::wstring &exePath, const std::wstring &workDir) {
-    // Tier 1: Ask non-elevated Explorer desktop shell to launch the widget directly (zero seclogon needed).
-    if (LaunchViaExplorerShellExecute(exePath, workDir)) {
+bool LaunchDeElevatedAsInteractiveUser(const std::wstring &exePath, const std::wstring &workDir,
+                                       const std::wstring &args = L"") {
+    // Tier 1: Ask non-elevated Explorer desktop shell to launch directly (zero seclogon needed).
+    if (LaunchViaExplorerShellExecute(exePath, workDir, args)) {
         return true;
     }
 
@@ -627,6 +635,10 @@ bool LaunchDeElevatedAsInteractiveUser(const std::wstring &exePath, const std::w
                             si.cb = sizeof(si);
                             PROCESS_INFORMATION pi{};
                             std::wstring cmd = L"\"" + exePath + L"\"";
+                            if (!args.empty()) {
+                                cmd += L" ";
+                                cmd += args;
+                            }
                             if (CreateProcessWithTokenW(
                                     hPrimary, logonFlags, exePath.c_str(), &cmd[0],
                                     DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
@@ -649,7 +661,8 @@ bool LaunchDeElevatedAsInteractiveUser(const std::wstring &exePath, const std::w
     }
 
     // Tier 3: Last-resort ShellExecuteW fallback.
-    HINSTANCE res = ShellExecuteW(nullptr, L"open", exePath.c_str(), nullptr,
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", exePath.c_str(),
+                                  args.empty() ? nullptr : args.c_str(),
                                   workDir.c_str(), SW_SHOWNORMAL);
     return reinterpret_cast<INT_PTR>(res) > 32;
 }
@@ -669,21 +682,46 @@ InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
         return res;
     }
 
-    SetProgressStep(progressHwnd, 12, L"Stopping any running instances...");
+    SetProgressStep(progressHwnd, 12, L"Stopping any running instances & service...");
     StopRunningWidgetInstances(3500);
+    {
+        SC_HANDLE scmStop = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (scmStop) {
+            SC_HANDLE svc = OpenServiceW(scmStop, SVC_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS);
+            if (svc) {
+                SERVICE_STATUS st{};
+                ControlService(svc, SERVICE_CONTROL_STOP, &st);
+                for (int i = 0; i < 30; ++i) {
+                    if (!QueryServiceStatus(svc, &st) || st.dwCurrentState == SERVICE_STOPPED) break;
+                    Sleep(150);
+                }
+                CloseServiceHandle(svc);
+            }
+            CloseServiceHandle(scmStop);
+        }
+    }
 
     SetProgressStep(progressHwnd, 25, L"Checking WMI & Offline Files prerequisites...");
     EnsureServiceRunning(L"Winmgmt", 5000);
 
     CscStatus csc = QueryOfflineFilesStatus();
-    if (!csc.enabled && opts.enableCscIfDisabled) {
-        bool reboot = false;
-        DWORD err = EnableOfflineFiles(true, &reboot);
-        if (err == ERROR_SUCCESS && reboot) {
+    bool cscDisabledByUs = false;
+    if (opts.operatingMode == 0) {
+        if (!csc.enabled && opts.enableCscIfDisabled) {
+            bool reboot = false;
+            DWORD err = EnableOfflineFiles(true, &reboot);
+            if (err == ERROR_SUCCESS && reboot) {
+                res.rebootRequired = true;
+            }
+        } else if (csc.enabled && !csc.active) {
             res.rebootRequired = true;
         }
-    } else if (csc.enabled && !csc.active) {
-        res.rebootRequired = true;
+    } else if (opts.operatingMode == 1 && opts.disableCsc && csc.enabled) {
+        bool reboot = false;
+        if (EnableOfflineFiles(false, &reboot) == ERROR_SUCCESS) {
+            cscDisabledByUs = true;
+            if (reboot) res.rebootRequired = true;
+        }
     }
 
     SetProgressStep(progressHwnd, 42, L"Creating program directory...");
@@ -722,8 +760,28 @@ InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
         if (!opts.serverHost.empty()) {
             WriteRegStr(modeKey, L"ServerHost", opts.serverHost);
         }
+        if (cscDisabledByUs) {
+            DWORD dc = 1u;
+            RegSetValueExW(modeKey, L"CscDisabledBySyncCrest", 0, REG_DWORD,
+                           reinterpret_cast<const BYTE *>(&dc), sizeof(dc));
+        }
         if (!opts.serverToken.empty()) {
-            WriteRegStr(modeKey, L"ServerAuthToken", opts.serverToken);
+            DATA_BLOB in{};
+            in.cbData = static_cast<DWORD>(opts.serverToken.size() * sizeof(wchar_t));
+            in.pbData = reinterpret_cast<BYTE *>(const_cast<wchar_t *>(opts.serverToken.data()));
+            DATA_BLOB out{};
+            if (CryptProtectData(&in, L"SyncCrestToken", nullptr, nullptr, nullptr,
+                                 CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE, &out)) {
+                static const char kHex[] = "0123456789abcdef";
+                std::wstring enc = L"dpapi:";
+                enc.reserve(6 + out.cbData * 2);
+                for (DWORD i = 0; i < out.cbData; ++i) {
+                    enc.push_back(static_cast<wchar_t>(kHex[(out.pbData[i] >> 4) & 0xF]));
+                    enc.push_back(static_cast<wchar_t>(kHex[out.pbData[i] & 0xF]));
+                }
+                LocalFree(out.pbData);
+                WriteRegStr(modeKey, L"ServerAuthToken", enc);
+            }
         }
         RegCloseKey(modeKey);
     }
@@ -813,7 +871,9 @@ InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
     SetProgressStep(progressHwnd, 90, L"Launching SyncCrest...");
     if (opts.launchAfter && !(opts.operatingMode == 2 && opts.serverHeadless)) {
         if (opts.operatingMode == 1 && !opts.silent) {
-            ShellExecuteW(nullptr, L"open", appExe.c_str(), L"--setup-wizard", dir.c_str(), SW_SHOWNORMAL);
+            LaunchDeElevatedAsInteractiveUser(appExe, dir, L"--setup-wizard");
+        } else if (opts.operatingMode == 2) {
+            LaunchDeElevatedAsInteractiveUser(appExe, dir, L"--server-ui");
         } else {
             LaunchDeElevatedAsInteractiveUser(appExe, dir);
         }

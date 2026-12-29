@@ -52,19 +52,68 @@ CfApiProvider::~CfApiProvider() {
 }
 
 void CALLBACK CfApiProvider::OnFetchDataThunk(const CF_CALLBACK_INFO *info,
-                                                const CF_CALLBACK_PARAMETERS * /*params*/) {
-    if (!info || !info->CallbackContext) return;
+                                                const CF_CALLBACK_PARAMETERS *params) {
+    if (!info || !params || !info->CallbackContext) return;
     auto *self = reinterpret_cast<CfApiProvider *>(info->CallbackContext);
-    std::wstring path = info->NormalizedPath ? info->NormalizedPath : L"";
     std::string id;
     if (info->FileIdentity && info->FileIdentityLength > 0) {
         id.assign(static_cast<const char *>(info->FileIdentity), info->FileIdentityLength);
     }
+
+    auto sendTransfer = [&](uint64_t offset, const void *buf, uint64_t len, LONG ntStatus) -> bool {
+        if (!self->api_.pCfExecute) return false;
+        CF_OPERATION_INFO opInfo{};
+        opInfo.StructSize = sizeof(opInfo);
+        opInfo.Type = CF_OPERATION_TYPE_TRANSFER_DATA;
+        opInfo.ConnectionKey = info->ConnectionKey;
+        opInfo.TransferKey = info->TransferKey;
+        opInfo.RequestKey = info->RequestKey;
+
+        CF_OPERATION_PARAMETERS opParams{};
+        opParams.ParamSize = sizeof(opParams);
+        opParams.TransferData.Flags = CF_OPERATION_TRANSFER_DATA_FLAG_NONE;
+        opParams.TransferData.CompletionStatus = ntStatus;
+        opParams.TransferData.Buffer = buf;
+        opParams.TransferData.Offset.QuadPart = static_cast<LONGLONG>(offset);
+        opParams.TransferData.Length.QuadPart = static_cast<LONGLONG>(len);
+        return SUCCEEDED(self->api_.pCfExecute(&opInfo, &opParams));
+    };
+
     FetchDataCallback cb;
     EnterCriticalSection(&self->cs_);
     cb = self->fetchCb_;
     LeaveCriticalSection(&self->cs_);
-    if (cb) cb(path, id);
+
+    uint64_t reqOff = static_cast<uint64_t>(
+        params->FetchData.RequiredFileOffset.QuadPart > 0 ? params->FetchData.RequiredFileOffset.QuadPart : 0);
+    uint64_t reqLen = static_cast<uint64_t>(
+        params->FetchData.RequiredLength.QuadPart > 0 ? params->FetchData.RequiredLength.QuadPart : 0);
+
+    if (!cb || id.empty() || reqLen == 0) {
+        sendTransfer(reqOff, nullptr, reqLen, static_cast<LONG>(0xC0000001u));  // STATUS_UNSUCCESSFUL
+        return;
+    }
+
+    constexpr uint64_t kStep = 1024u * 1024u;
+    uint64_t done = 0;
+    while (done < reqLen) {
+        uint64_t chunkLen = (reqLen - done < kStep) ? (reqLen - done) : kStep;
+        std::vector<uint8_t> data;
+        if (!cb(id, reqOff + done, chunkLen, data) || data.empty()) {
+            sendTransfer(reqOff + done, nullptr, reqLen - done, static_cast<LONG>(0xC0000001u));
+            return;
+        }
+        if (!sendTransfer(reqOff + done, data.data(), data.size(), 0)) {
+            return;
+        }
+        done += data.size();
+        if (self->api_.pCfReportProviderProgress) {
+            LARGE_INTEGER totalLi{}, doneLi{};
+            totalLi.QuadPart = static_cast<LONGLONG>(reqLen);
+            doneLi.QuadPart = static_cast<LONGLONG>(done);
+            self->api_.pCfReportProviderProgress(info->ConnectionKey, info->TransferKey, totalLi, doneLi);
+        }
+    }
 }
 
 bool CfApiProvider::ConnectSyncRoot(const std::wstring &rootPath, FetchDataCallback onFetch) {

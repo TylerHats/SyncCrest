@@ -154,7 +154,7 @@ python3 scripts/make_cab.py "$BUILD_DIR/payload.cab" \
   src/installer/installer_main.cpp \
   "$BUILD_DIR/installer_res.o" \
   "${COMMON_LDFLAGS[@]}" \
-  -lgdiplus -lole32 -loleaut32 -luuid -lcomctl32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -ldwmapi -luxtheme -lcabinet \
+  -lgdiplus -lole32 -loleaut32 -luuid -lcomctl32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -ldwmapi -luxtheme -lcabinet -lcrypt32 \
   -o "$DIST_DIR/$SETUP_EXE"
 
 python3 scripts/fix_pe_checksum.py --fix "$DIST_DIR/$SETUP_EXE"

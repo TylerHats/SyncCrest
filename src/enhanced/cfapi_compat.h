@@ -133,6 +133,36 @@ struct CF_PLACEHOLDER_CREATE_INFO {
 
 using CF_CONNECTION_KEY = LONGLONG;
 using CF_TRANSFER_KEY = LARGE_INTEGER;
+using CF_REQUEST_KEY = LARGE_INTEGER;
+
+enum CF_OPERATION_TYPE : int {
+    CF_OPERATION_TYPE_TRANSFER_DATA = 0
+};
+
+enum CF_OPERATION_TRANSFER_DATA_FLAGS : ULONG {
+    CF_OPERATION_TRANSFER_DATA_FLAG_NONE = 0x00000000
+};
+
+struct CF_OPERATION_INFO {
+    ULONG StructSize;
+    CF_OPERATION_TYPE Type;
+    CF_CONNECTION_KEY ConnectionKey;
+    CF_TRANSFER_KEY TransferKey;
+    LPCVOID CorrelationVector;
+    LPVOID SyncStatus;
+    CF_REQUEST_KEY RequestKey;
+};
+
+struct CF_OPERATION_PARAMETERS {
+    ULONG ParamSize;
+    struct {
+        CF_OPERATION_TRANSFER_DATA_FLAGS Flags;
+        LONG CompletionStatus;  // NTSTATUS: 0 = STATUS_SUCCESS, 0xC0000001 = STATUS_UNSUCCESSFUL
+        LPCVOID Buffer;
+        LARGE_INTEGER Offset;
+        LARGE_INTEGER Length;
+    } TransferData;
+};
 
 enum CF_CALLBACK_TYPE : UINT32 {
     CF_CALLBACK_TYPE_FETCH_DATA = 0,
@@ -200,6 +230,7 @@ struct CfApiLoader {
     HRESULT(WINAPI *pCfSetInSyncState)(HANDLE, CF_IN_SYNC_STATE, CF_SET_IN_SYNC_FLAGS, LONGLONG *) = nullptr;
     HRESULT(WINAPI *pCfDehydratePlaceholder)(HANDLE, LARGE_INTEGER, LARGE_INTEGER, ULONG, LPOVERLAPPED) = nullptr;
     HRESULT(WINAPI *pCfHydratePlaceholder)(HANDLE, LARGE_INTEGER, LARGE_INTEGER, ULONG, LPOVERLAPPED) = nullptr;
+    HRESULT(WINAPI *pCfExecute)(const CF_OPERATION_INFO *, CF_OPERATION_PARAMETERS *) = nullptr;
     HRESULT(WINAPI *pCfReportProviderProgress)(CF_CONNECTION_KEY, CF_TRANSFER_KEY, LARGE_INTEGER, LARGE_INTEGER) = nullptr;
 
     bool Load() {
@@ -215,6 +246,7 @@ struct CfApiLoader {
         ResolveProc(mod, "CfSetInSyncState", pCfSetInSyncState);
         ResolveProc(mod, "CfDehydratePlaceholder", pCfDehydratePlaceholder);
         ResolveProc(mod, "CfHydratePlaceholder", pCfHydratePlaceholder);
+        ResolveProc(mod, "CfExecute", pCfExecute);
         ResolveProc(mod, "CfReportProviderProgress", pCfReportProviderProgress);
         return pCfRegisterSyncRoot != nullptr;
     }

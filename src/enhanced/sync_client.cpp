@@ -256,6 +256,44 @@ bool SyncClient::GetTreeDelta(const std::string &shareId, uint64_t sinceSeq,
     return true;
 }
 
+bool SyncClient::FetchChunkBytes(const std::string &shareId, const std::string &relPath,
+                                 uint64_t offset, uint32_t length,
+                                 std::vector<uint8_t> &outBytes) {
+    outBytes.clear();
+    EnterCriticalSection(&cs_);
+    if (!connected_) {
+        LeaveCriticalSection(&cs_);
+        return false;
+    }
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["share_id"] = shareId;
+    req["rel_path"] = relPath;
+    req["offset"] = offset;
+    req["length"] = static_cast<int64_t>(length);
+    uint32_t sid = nextStreamId_++;
+    bool sent = tls_.SendFrame(core::BuildJsonFrame(core::FrameType::DownloadChunk, sid, req));
+    core::WireFrame resp;
+    bool got = sent && tls_.RecvFrame(resp) && resp.header.type == core::FrameType::ChunkData;
+    LeaveCriticalSection(&cs_);
+
+    if (!got) return false;
+    std::vector<uint8_t> raw;
+    if (!core::UnwrapFramePayload(resp, raw) || raw.size() < core::kChunkMetaSize) return false;
+    core::ChunkDataMeta meta;
+    if (!core::DecodeChunkMeta(raw.data(), raw.size(), meta)) return false;
+
+    size_t dataBytes = raw.size() - core::kChunkMetaSize;
+    uint8_t digest[32]{};
+    if (!ComputeSha256Bytes(raw.data() + core::kChunkMetaSize, dataBytes, digest) ||
+        std::memcmp(digest, meta.sha256, 32) != 0) {
+        return false;
+    }
+    if (dataBytes > 0) {
+        outBytes.assign(raw.data() + core::kChunkMetaSize, raw.data() + raw.size());
+    }
+    return true;
+}
+
 bool SyncClient::DownloadFile(const std::string &shareId, const std::string &relPath,
                               const std::wstring &destPath, uint64_t expectedSize,
                               const core::TunnelProfile &profile, BytesProgressCb onProgress) {
@@ -271,42 +309,15 @@ bool SyncClient::DownloadFile(const std::string &shareId, const std::string &rel
         uint32_t reqLen = expectedSize == 0
                               ? 0u
                               : static_cast<uint32_t>((std::min<uint64_t>)(chunkLen, expectedSize - offset));
-        EnterCriticalSection(&cs_);
-        if (!connected_) {
-            LeaveCriticalSection(&cs_);
+        std::vector<uint8_t> chunkData;
+        if (!FetchChunkBytes(shareId, relPath, offset, reqLen, chunkData)) {
             ok = false;
             break;
         }
-        core::JsonValue req = core::JsonValue::MakeObject();
-        req["share_id"] = shareId;
-        req["rel_path"] = relPath;
-        req["offset"] = offset;
-        req["length"] = static_cast<int64_t>(reqLen);
-        uint32_t sid = nextStreamId_++;
-        bool sent = tls_.SendFrame(core::BuildJsonFrame(core::FrameType::DownloadChunk, sid, req));
-        core::WireFrame resp;
-        bool got = sent && tls_.RecvFrame(resp) && resp.header.type == core::FrameType::ChunkData;
-        LeaveCriticalSection(&cs_);
-
-        if (!got) {
-            ok = false;
-            break;
-        }
-        std::vector<uint8_t> raw;
-        if (!core::UnwrapFramePayload(resp, raw) || raw.size() < core::kChunkMetaSize) {
-            ok = false;
-            break;
-        }
-        core::ChunkDataMeta meta;
-        if (!core::DecodeChunkMeta(raw.data(), raw.size(), meta)) {
-            ok = false;
-            break;
-        }
-        size_t dataBytes = raw.size() - core::kChunkMetaSize;
+        size_t dataBytes = chunkData.size();
         if (dataBytes > 0) {
             DWORD wr = 0;
-            if (!WriteFile(h, raw.data() + core::kChunkMetaSize,
-                           static_cast<DWORD>(dataBytes), &wr, nullptr) ||
+            if (!WriteFile(h, chunkData.data(), static_cast<DWORD>(dataBytes), &wr, nullptr) ||
                 wr != static_cast<DWORD>(dataBytes)) {
                 ok = false;
                 break;

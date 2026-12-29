@@ -404,17 +404,33 @@ bool SaveUserFolderPairs(const std::vector<SyncFolderPair> &pairs) {
     return MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
 }
 
-bool IsUserStartupEnabled() {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_RUN_KEY, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
-        return true;
-    }
-    std::wstring val;
-    bool exists = ReadString(hKey, REG_RUN_VALUE, val) && !val.empty();
-    RegCloseKey(hKey);
-    if (exists) return true;
+constexpr wchar_t REG_STARTUP_APPROVED_RUN[] =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 
-    // If neither HKCU Run nor HKLM Run is present, fall back to UserStartupEnabled pref.
+bool IsUserStartupEnabled() {
+    HKEY hApp = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_STARTUP_APPROVED_RUN, 0, KEY_READ, &hApp) ==
+        ERROR_SUCCESS) {
+        BYTE data[12]{};
+        DWORD type = 0;
+        DWORD sz = sizeof(data);
+        if (RegQueryValueExW(hApp, REG_RUN_VALUE, nullptr, &type, data, &sz) == ERROR_SUCCESS &&
+            type == REG_BINARY && sz >= 1) {
+            RegCloseKey(hApp);
+            // Windows Task Manager convention: odd byte (0x03) = disabled, even byte (0x02) = enabled.
+            return (data[0] & 0x01u) == 0u;
+        }
+        RegCloseKey(hApp);
+    }
+
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_RUN_KEY, 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        std::wstring val;
+        bool exists = ReadString(hKey, REG_RUN_VALUE, val) && !val.empty();
+        RegCloseKey(hKey);
+        if (exists) return true;
+    }
+
     HKEY hPref = nullptr;
     bool pref = true;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, REG_SETTINGS_KEY, 0, KEY_READ, &hPref) == ERROR_SUCCESS) {
@@ -424,28 +440,19 @@ bool IsUserStartupEnabled() {
     return pref;
 }
 
-bool SetUserStartupEnabled(bool enabled, const std::wstring &exePathWithArgs) {
-    HKEY hKey = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_RUN_KEY, 0, nullptr,
-                        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hKey, nullptr) !=
-        ERROR_SUCCESS) {
-        return false;
-    }
+bool SetUserStartupEnabled(bool enabled, const std::wstring & /*exePathWithArgs*/) {
+    // Update Windows' native per-user StartupApproved\Run override so disabling
+    // works even when SyncCrest is registered machine-wide in HKLM\...\Run.
+    HKEY hApp = nullptr;
     bool ok = false;
-    if (enabled) {
-        std::wstring cmd = exePathWithArgs;
-        if (cmd.empty()) {
-            wchar_t exeBuf[MAX_PATH * 2]{};
-            DWORD len = GetModuleFileNameW(nullptr, exeBuf, ARRAYSIZE(exeBuf));
-            cmd = L"\"" + std::wstring(exeBuf, len) + L"\"";
-        }
-        WriteString(hKey, REG_RUN_VALUE, cmd);
-        ok = true;
-    } else {
-        LSTATUS rc = RegDeleteValueW(hKey, REG_RUN_VALUE);
-        ok = (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND);
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_STARTUP_APPROVED_RUN, 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hApp, nullptr) ==
+        ERROR_SUCCESS) {
+        BYTE val[12]{};
+        val[0] = enabled ? 0x02u : 0x03u;
+        ok = (RegSetValueExW(hApp, REG_RUN_VALUE, 0, REG_BINARY, val, sizeof(val)) == ERROR_SUCCESS);
+        RegCloseKey(hApp);
     }
-    RegCloseKey(hKey);
 
     HKEY hPref = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_SETTINGS_KEY, 0, nullptr,

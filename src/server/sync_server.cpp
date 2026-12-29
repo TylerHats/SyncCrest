@@ -231,7 +231,14 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
     bool hasSspiCtx = false;
     SecInvalidateHandle(&sspiCred);
     SecInvalidateHandle(&sspiCtx);
-    std::map<uint32_t, std::pair<std::wstring, std::wstring>> activeUploads;  // streamId -> (tmpPath, finalPath)
+    struct ActiveUpload {
+        std::wstring tmpPath;
+        std::wstring finalPath;
+        std::string shareId;
+        std::string relPath;
+        bool corrupt = false;
+    };
+    std::map<uint32_t, ActiveUpload> activeUploads;
 
     auto cleanupSspi = [&]() {
         if (hasSspiCtx) {
@@ -473,21 +480,26 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
             std::wstring full = JoinSharePathSafe(root, relPath);
             if (full.empty()) continue;
 
-            HANDLE h = CreateFileW(full.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            HANDLE h = INVALID_HANDLE_VALUE;
+            std::vector<uint8_t> buf(core::kChunkMetaSize + length);
+            DWORD rd = 0;
+            runImpersonated([&]() {
+                h = CreateFileW(full.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    LARGE_INTEGER li{};
+                    li.QuadPart = static_cast<LONGLONG>(offset);
+                    SetFilePointerEx(h, li, nullptr, FILE_BEGIN);
+                    ReadFile(h, buf.data() + core::kChunkMetaSize, length, &rd, nullptr);
+                    CloseHandle(h);
+                }
+            });
             if (h == INVALID_HANDLE_VALUE) {
                 core::JsonValue err = core::JsonValue::MakeObject();
                 err["error"] = "open_failed";
                 sendJson(core::FrameType::OpAck, f.header.streamId, err, core::FLAG_ERROR);
                 continue;
             }
-            LARGE_INTEGER li{};
-            li.QuadPart = static_cast<LONGLONG>(offset);
-            SetFilePointerEx(h, li, nullptr, FILE_BEGIN);
-            std::vector<uint8_t> buf(core::kChunkMetaSize + length);
-            DWORD rd = 0;
-            ReadFile(h, buf.data() + core::kChunkMetaSize, length, &rd, nullptr);
-            CloseHandle(h);
 
             core::ChunkDataMeta meta;
             meta.offset = offset;
@@ -519,16 +531,26 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
             }
             std::wstring finalPath = JoinSharePathSafe(root, relPath);
             if (finalPath.empty()) continue;
-            EnsureParentDirs(finalPath);
             std::wstring tmpPath = finalPath + L".sc2tmp";
-            HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                                   CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                CloseHandle(h);
-                activeUploads[f.header.streamId] = {tmpPath, finalPath};
+            bool created = false;
+            runImpersonated([&]() {
+                EnsureParentDirs(finalPath);
+                HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    CloseHandle(h);
+                    created = true;
+                }
+            });
+            if (created) {
+                activeUploads[f.header.streamId] = ActiveUpload{tmpPath, finalPath, shareId, relPath, false};
                 core::JsonValue ack = core::JsonValue::MakeObject();
                 ack["ok"] = true;
                 sendJson(core::FrameType::UploadAck, f.header.streamId, ack);
+            } else {
+                core::JsonValue err = core::JsonValue::MakeObject();
+                err["error"] = "access_denied";
+                sendJson(core::FrameType::UploadAck, f.header.streamId, err, core::FLAG_ERROR);
             }
             continue;
         }
@@ -537,20 +559,35 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
             auto it = activeUploads.find(f.header.streamId);
             if (it == activeUploads.end()) continue;
             std::vector<uint8_t> raw;
-            if (!core::UnwrapFramePayload(f, raw) || raw.size() < core::kChunkMetaSize) continue;
-            core::ChunkDataMeta meta;
-            if (!core::DecodeChunkMeta(raw.data(), raw.size(), meta)) continue;
-            HANDLE h = CreateFileW(it->second.first.c_str(), GENERIC_WRITE, 0, nullptr,
-                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                LARGE_INTEGER li{};
-                li.QuadPart = static_cast<LONGLONG>(meta.offset);
-                SetFilePointerEx(h, li, nullptr, FILE_BEGIN);
-                DWORD wr = 0;
-                WriteFile(h, raw.data() + core::kChunkMetaSize,
-                          static_cast<DWORD>(raw.size() - core::kChunkMetaSize), &wr, nullptr);
-                CloseHandle(h);
+            if (!core::UnwrapFramePayload(f, raw) || raw.size() < core::kChunkMetaSize) {
+                it->second.corrupt = true;
+                continue;
             }
+            core::ChunkDataMeta meta;
+            if (!core::DecodeChunkMeta(raw.data(), raw.size(), meta)) {
+                it->second.corrupt = true;
+                continue;
+            }
+            size_t dataLen = raw.size() - core::kChunkMetaSize;
+            uint8_t digest[32]{};
+            if (!ComputeSha256Bytes(raw.data() + core::kChunkMetaSize, dataLen, digest) ||
+                std::memcmp(digest, meta.sha256, 32) != 0) {
+                it->second.corrupt = true;
+                continue;
+            }
+            runImpersonated([&]() {
+                HANDLE h = CreateFileW(it->second.tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    LARGE_INTEGER li{};
+                    li.QuadPart = static_cast<LONGLONG>(meta.offset);
+                    SetFilePointerEx(h, li, nullptr, FILE_BEGIN);
+                    DWORD wr = 0;
+                    WriteFile(h, raw.data() + core::kChunkMetaSize,
+                              static_cast<DWORD>(dataLen), &wr, nullptr);
+                    CloseHandle(h);
+                }
+            });
             continue;
         }
 
@@ -558,11 +595,23 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
             auto it = activeUploads.find(f.header.streamId);
             core::JsonValue ack = core::JsonValue::MakeObject();
             if (it != activeUploads.end()) {
-                bool ok = MoveFileExW(it->second.first.c_str(), it->second.second.c_str(),
-                                      MOVEFILE_REPLACE_EXISTING) != FALSE;
-                ack["ok"] = ok;
-                activeUploads.erase(it);
-                sendJson(core::FrameType::UploadAck, f.header.streamId, ack, ok ? 0 : core::FLAG_ERROR);
+                if (it->second.corrupt) {
+                    runImpersonated([&]() { DeleteFileW(it->second.tmpPath.c_str()); });
+                    ack["ok"] = false;
+                    ack["error"] = "checksum_mismatch";
+                    activeUploads.erase(it);
+                    sendJson(core::FrameType::UploadAck, f.header.streamId, ack, core::FLAG_ERROR);
+                } else {
+                    bool ok = false;
+                    runImpersonated([&]() {
+                        ok = MoveFileExW(it->second.tmpPath.c_str(), it->second.finalPath.c_str(),
+                                         MOVEFILE_REPLACE_EXISTING) != FALSE;
+                    });
+                    if (ok) indexer_.NotifyFileChanged(it->second.shareId, it->second.relPath);
+                    ack["ok"] = ok;
+                    activeUploads.erase(it);
+                    sendJson(core::FrameType::UploadAck, f.header.streamId, ack, ok ? 0 : core::FLAG_ERROR);
+                }
             } else {
                 ack["ok"] = false;
                 ack["error"] = "no_active_upload";
@@ -577,11 +626,16 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
             ServerShareConfig sc;
             std::wstring root;
             bool ok = false;
-            if (findShare(req.GetString("share_id"), sc, root) && !sc.readOnly) {
-                std::wstring full = JoinSharePathSafe(root, req.GetString("rel_path"));
+            std::string shareId = req.GetString("share_id");
+            std::string relPath = req.GetString("rel_path");
+            if (findShare(shareId, sc, root) && !sc.readOnly) {
+                std::wstring full = JoinSharePathSafe(root, relPath);
                 if (!full.empty()) {
-                    ok = CreateDirectoryW(full.c_str(), nullptr) != FALSE ||
-                         GetLastError() == ERROR_ALREADY_EXISTS;
+                    runImpersonated([&]() {
+                        ok = CreateDirectoryW(full.c_str(), nullptr) != FALSE ||
+                             GetLastError() == ERROR_ALREADY_EXISTS;
+                    });
+                    if (ok) indexer_.NotifyFileChanged(shareId, relPath);
                 }
             }
             core::JsonValue ack = core::JsonValue::MakeObject();
@@ -596,15 +650,20 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
             ServerShareConfig sc;
             std::wstring root;
             bool ok = false;
-            if (findShare(req.GetString("share_id"), sc, root) && !sc.readOnly) {
-                std::wstring full = JoinSharePathSafe(root, req.GetString("rel_path"));
+            std::string shareId = req.GetString("share_id");
+            std::string relPath = req.GetString("rel_path");
+            if (findShare(shareId, sc, root) && !sc.readOnly) {
+                std::wstring full = JoinSharePathSafe(root, relPath);
                 if (!full.empty()) {
-                    DWORD attr = GetFileAttributesW(full.c_str());
-                    if (attr != INVALID_FILE_ATTRIBUTES) {
-                        ok = (attr & FILE_ATTRIBUTE_DIRECTORY)
-                                 ? (RemoveDirectoryW(full.c_str()) != FALSE)
-                                 : (DeleteFileW(full.c_str()) != FALSE);
-                    }
+                    runImpersonated([&]() {
+                        DWORD attr = GetFileAttributesW(full.c_str());
+                        if (attr != INVALID_FILE_ATTRIBUTES) {
+                            ok = (attr & FILE_ATTRIBUTE_DIRECTORY)
+                                     ? (RemoveDirectoryW(full.c_str()) != FALSE)
+                                     : (DeleteFileW(full.c_str()) != FALSE);
+                        }
+                    });
+                    if (ok) indexer_.NotifyFileChanged(shareId, relPath);
                 }
             }
             core::JsonValue ack = core::JsonValue::MakeObject();
@@ -615,7 +674,7 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
     }
 
     for (const auto &kv : activeUploads) {
-        DeleteFileW(kv.second.first.c_str());
+        DeleteFileW(kv.second.tmpPath.c_str());
     }
     cleanupSspi();
 }

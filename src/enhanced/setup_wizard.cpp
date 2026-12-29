@@ -42,7 +42,8 @@ enum WizCtrlIds : int {
     IDC_WIZ_PROG = 7022,
     IDC_WIZ_BTN_APPLY = 7023,
     IDC_WIZ_BTN_CLOSE = 7024,
-    IDC_WIZ_CHK_DISABLE_CSC = 7025
+    IDC_WIZ_CHK_DISABLE_CSC = 7025,
+    IDC_WIZ_CB_SHARE = 7026
 };
 
 struct WizState {
@@ -148,10 +149,18 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                       reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_WIZ_ED_TOKEN)), inst, nullptr);
             apply(et, st->uiFont);
 
-            HWND lProbe = CreateWindowExW(0, L"STATIC", L"Click Test to verify TLS & fetch server auth mode.",
-                                          WS_CHILD | WS_VISIBLE, S(28), S(104), S(530), S(20), hwnd,
+            HWND lProbe = CreateWindowExW(0, L"STATIC", L"Click Test to verify TLS, fetch auth mode & shares.",
+                                          WS_CHILD | WS_VISIBLE, S(28), S(104), S(290), S(20), hwnd,
                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_WIZ_LBL_PROBE)), inst, nullptr);
             apply(lProbe, st->uiFont);
+
+            HWND cbShare = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                           S(328), S(100), S(232), S(120), hwnd,
+                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_WIZ_CB_SHARE)), inst, nullptr);
+            apply(cbShare, st->uiFont);
+            SendMessageW(cbShare, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"share_1 (default)"));
+            SendMessageW(cbShare, CB_SETCURSEL, 0, 0);
 
             HWND g2 = CreateWindowExW(0, L"BUTTON", L"2. Redirected Folders & Sync Policy",
                                       WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
@@ -208,26 +217,26 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             st->cscWasEnabled = QueryOfflineFilesStatus().enabled;
             HWND cDisCsc = CreateWindowExW(0, L"BUTTON", L"Disable Windows Offline Files (CSC) on this PC",
                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                           S(18), S(296), S(420), S(20), hwnd,
+                                           S(18), S(300), S(420), S(22), hwnd,
                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_WIZ_CHK_DISABLE_CSC)), inst, nullptr);
             apply(cDisCsc, st->uiFont);
             EnableWindow(cDisCsc, st->cscWasEnabled);
 
             HWND lStat = CreateWindowExW(0, L"STATIC", L"Ready. Original folder locations are backed up to rollback_manifest.json.",
-                                         WS_CHILD | WS_VISIBLE, S(18), S(306), S(552), S(20), hwnd,
+                                         WS_CHILD | WS_VISIBLE, S(18), S(330), S(552), S(20), hwnd,
                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_WIZ_LBL_STATUS)), inst, nullptr);
             apply(lStat, st->uiFont);
 
             HWND prog = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE,
-                                        S(14), S(328), S(560), S(16), hwnd,
+                                        S(14), S(354), S(560), S(16), hwnd,
                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_WIZ_PROG)), inst, nullptr);
             SendMessageW(prog, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
             HWND bApply = CreateWindowExW(0, L"BUTTON", L"Apply Setup", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                          S(364), S(356), S(110), S(30), hwnd,
+                                          S(364), S(382), S(110), S(30), hwnd,
                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_WIZ_BTN_APPLY)), inst, nullptr);
             HWND bClose = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                          S(484), S(356), S(90), S(30), hwnd,
+                                          S(484), S(382), S(90), S(30), hwnd,
                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_WIZ_BTN_CLOSE)), inst, nullptr);
             apply(bApply, st->uiFont); apply(bClose, st->uiFont);
 
@@ -253,14 +262,33 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             int id = LOWORD(wParam);
             if (id == IDC_WIZ_BTN_PROBE) {
                 wchar_t host[256]{};
+                wchar_t tok[512]{};
                 GetDlgItemTextW(hwnd, IDC_WIZ_ED_HOST, host, ARRAYSIZE(host));
+                GetDlgItemTextW(hwnd, IDC_WIZ_ED_TOKEN, tok, ARRAYSIZE(tok));
                 int port = static_cast<int>(GetDlgItemInt(hwnd, IDC_WIZ_ED_PORT, nullptr, FALSE));
                 if (port <= 0) port = 9443;
                 st->probe = SyncClient::ProbeServerInfo(host, port, 3500);
                 if (st->probe.ok) {
-                    std::wstring msgTxt = L"Connected: v" + U8ToWw(st->probe.version) +
-                                          L" | Auth: " + U8ToWw(st->probe.authMode);
+                    std::wstring msgTxt = L"OK: v" + U8ToWw(st->probe.version) +
+                                          L" | " + U8ToWw(st->probe.authMode);
                     SetDlgItemTextW(hwnd, IDC_WIZ_LBL_PROBE, msgTxt.c_str());
+
+                    SyncClient cli;
+                    std::string authErr;
+                    int tlen = WideCharToMultiByte(CP_UTF8, 0, tok, -1, nullptr, 0, nullptr, nullptr);
+                    std::string tokU8(tlen > 1 ? static_cast<size_t>(tlen - 1) : 0, '\0');
+                    if (tlen > 1) WideCharToMultiByte(CP_UTF8, 0, tok, -1, &tokU8[0], tlen, nullptr, nullptr);
+                    if (cli.ConnectAndAuthenticate(host, port, st->probe.tlsFingerprint, tokU8, authErr)) {
+                        if (cli.ListShares(st->shares) && !st->shares.empty()) {
+                            HWND cb = GetDlgItem(hwnd, IDC_WIZ_CB_SHARE);
+                            SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+                            for (const auto &sh : st->shares) {
+                                std::wstring label = U8ToWw(sh.name + " (" + sh.id + ")");
+                                SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+                            }
+                            SendMessageW(cb, CB_SETCURSEL, 0, 0);
+                        }
+                    }
                 } else {
                     std::wstring err = L"Failed: " + U8ToWw(st->probe.error);
                     SetDlgItemTextW(hwnd, IDC_WIZ_LBL_PROBE, err.c_str());
@@ -330,6 +358,12 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     {IDC_WIZ_CHK_VIDEOS, L"Videos"}
                 };
 
+                std::wstring selectedShareId = L"share_1";
+                int selShare = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_WIZ_CB_SHARE, CB_GETCURSEL, 0, 0));
+                if (selShare >= 0 && static_cast<size_t>(selShare) < st->shares.size()) {
+                    selectedShareId = U8ToWw(st->shares[static_cast<size_t>(selShare)].id);
+                }
+
                 std::vector<SyncFolderPair> pairs;
                 for (size_t i = 0; i < ARRAYSIZE(defs); ++i) {
                     if (IsDlgButtonChecked(hwnd, defs[i].id) != BST_CHECKED) continue;
@@ -355,7 +389,8 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     pair.id = defs[i].name;
                     pair.label = defs[i].name;
                     pair.knownFolderId = defs[i].name;
-                    pair.remoteShareId = L"share_1";
+                    pair.remoteShareId = selectedShareId;
+                    pair.remoteSubpath = defs[i].name;
                     pair.localPath = newPath;
                     pair.hydrationPolicy = (hyd == 1) ? HYDRATE_ON_DEMAND : HYDRATE_KEEP_LOCAL;
                     pair.enabled = true;
@@ -441,7 +476,7 @@ int RunSetupWizardModal(HWND owner) {
     }
     auto *st = new WizState();
     UINT d = GetDpiForWindowCompat(owner);
-    RECT rc{0, 0, MulDiv(590, d, 96), MulDiv(400, d, 96)};
+    RECT rc{0, 0, MulDiv(590, d, 96), MulDiv(432, d, 96)};
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, 0);
     HWND dlg = CreateWindowExW(
         0, WIZARD_WND_CLASS, L"SyncCrest - Enhanced Client Setup Wizard",

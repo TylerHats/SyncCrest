@@ -56,7 +56,8 @@ private:
     SyncSnapshot snapshot_;
     core::TurnBuckleSnapshot tbSnap_;
     std::vector<SyncActivityEntry> activityLog_;
-    std::map<std::wstring, ULONGLONG> dirtyFiles_;  // full local path -> last write tick
+    std::map<std::wstring, ULONGLONG> dirtyFiles_;       // full local path -> last write tick
+    std::map<std::wstring, ULONGLONG> recentDownloads_;  // self-upload suppression map
     CfApiProvider cfApi_;
     SyncClient client_;
     HANDLE stopEvent_ = nullptr;

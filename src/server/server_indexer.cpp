@@ -100,6 +100,7 @@ void ServerIndexer::Start(const std::vector<ServerShareConfig> &shares, ChangeCa
     onChange_ = std::move(onChange);
     for (const auto &cfg : shares) {
         auto *ss = new ShareState();
+        ss->owner = this;
         ss->cfg = cfg;
         ss->stopEvent = stopEvent_;
         if (cfg.indexingEnabled && cfg.localPath.find(L"{username}") == std::wstring::npos) {
@@ -149,6 +150,50 @@ void ServerIndexer::TriggerReindexAll() {
     LeaveCriticalSection(&cs_);
 }
 
+void ServerIndexer::NotifyFileChanged(const std::string &shareId, const std::string &relPath) {
+    if (shareId.empty() || relPath.empty()) return;
+    std::string norm = relPath;
+    for (char &c : norm) {
+        if (c == '\\') c = '/';
+    }
+
+    EnterCriticalSection(&cs_);
+    for (ShareState *ss : shares_) {
+        if (ss->cfg.id != shareId || !ss->cfg.indexingEnabled) continue;
+        if (ss->cfg.localPath.find(L"{username}") != std::wstring::npos) continue;
+
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, norm.c_str(), static_cast<int>(norm.size()), nullptr, 0);
+        std::wstring relW(static_cast<size_t>(wlen > 0 ? wlen : 0), L'\0');
+        if (wlen > 0) MultiByteToWideChar(CP_UTF8, 0, norm.c_str(), static_cast<int>(norm.size()), &relW[0], wlen);
+        for (wchar_t &c : relW) if (c == L'/') c = L'\\';
+        std::wstring full = ss->cfg.localPath;
+        if (!full.empty() && full.back() != L'\\') full.push_back(L'\\');
+        full += relW;
+
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        ++ss->changeSeq;
+        if (GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &fad)) {
+            IndexEntry e;
+            e.relPath = norm;
+            e.isDir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            e.size = e.isDir ? 0u : ((static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow);
+            e.mtimeUnixMs = FileTimeToUnixMs(fad.ftLastWriteTime);
+            e.attrs = fad.dwFileAttributes;
+            e.deleted = false;
+            e.rev = ss->changeSeq;
+            ss->entries[norm] = std::move(e);
+        } else {
+            auto it = ss->entries.find(norm);
+            if (it != ss->entries.end()) {
+                it->second.deleted = true;
+                it->second.rev = ss->changeSeq;
+            }
+        }
+        break;
+    }
+    LeaveCriticalSection(&cs_);
+}
+
 struct WatchParam {
     ServerIndexer *self;
     void *sharePtr;
@@ -187,8 +232,27 @@ DWORD WINAPI ServerIndexer::WatchShareThreadProc(LPVOID param) {
             break;
         }
         if (!GetOverlappedResult(dir, &ov, &bytes, FALSE)) continue;
-        // Increment sequence on change notifications; full stat happens on delta fetch.
-        ++ss->changeSeq;
+        if (!ss->owner) continue;
+        if (bytes == 0) {
+            EnterCriticalSection(&ss->owner->cs_);
+            ss->owner->FullScanLocked(ss);
+            LeaveCriticalSection(&ss->owner->cs_);
+            continue;
+        }
+        auto *fni = reinterpret_cast<FILE_NOTIFY_INFORMATION *>(buf.data());
+        while (fni) {
+            std::wstring relW(fni->FileName, fni->FileNameLength / sizeof(wchar_t));
+            std::string relU8 = WideToUtf8Idx(relW);
+            for (char &c : relU8) {
+                if (c == '\\') c = '/';
+            }
+            if (!relU8.empty()) {
+                ss->owner->NotifyFileChanged(ss->cfg.id, relU8);
+            }
+            if (fni->NextEntryOffset == 0) break;
+            fni = reinterpret_cast<FILE_NOTIFY_INFORMATION *>(
+                reinterpret_cast<BYTE *>(fni) + fni->NextEntryOffset);
+        }
     }
     if (ov.hEvent) CloseHandle(ov.hEvent);
     CloseHandle(dir);

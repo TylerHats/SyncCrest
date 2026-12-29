@@ -4,6 +4,7 @@
 #include "../core/json_lite.h"
 
 #include <knownfolders.h>
+#include <sddl.h>
 #include <shlobj.h>
 
 namespace synccrest::server {
@@ -168,8 +169,20 @@ bool SaveServerConfig(const ServerConfig &cfg) {
     std::string text = core::SerializeJson(j, true);
     std::wstring path = GetServerConfigPath();
     std::wstring tmp = path + L".tmp";
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+
+    // Restrict server_config.json (token hashes, share layout) to SYSTEM & Administrators only.
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = sd;
+        sa.bInheritHandle = FALSE;
+    }
+
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, sd ? &sa : nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (sd) LocalFree(sd);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD wr = 0;
     BOOL ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &wr, nullptr);

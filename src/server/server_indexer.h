@@ -40,6 +40,7 @@ public:
     void Start(const std::vector<ServerShareConfig> &shares, ChangeCallback onChange);
     void Stop();
     void TriggerReindexAll();
+    void NotifyFileChanged(const std::string &shareId, const std::string &relPath);
 
     // Returns entries with rev > sinceSeq and sets outCurrentSeq.
     // For shares with indexingEnabled == false, walks live directory on demand.
@@ -56,6 +57,7 @@ public:
 
 private:
     struct ShareState {
+        ServerIndexer *owner = nullptr;
         ServerShareConfig cfg;
         uint64_t changeSeq = 0;
         bool usnActive = false;

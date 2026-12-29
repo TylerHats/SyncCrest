@@ -12,7 +12,9 @@ namespace synccrest::enhanced {
 
 class CfApiProvider {
 public:
-    using FetchDataCallback = std::function<void(const std::wstring &path, const std::string &identityUtf8)>;
+    using FetchDataCallback = std::function<bool(const std::string &identityUtf8,
+                                                 uint64_t offset, uint64_t length,
+                                                 std::vector<uint8_t> &outData)>;
 
     CfApiProvider();
     ~CfApiProvider();

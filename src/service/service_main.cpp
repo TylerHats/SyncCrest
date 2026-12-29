@@ -79,7 +79,30 @@ DWORD WINAPI ServiceCtrlHandlerEx(DWORD control, DWORD /*eventType*/, LPVOID /*e
     }
 }
 
-std::string HandlePipeCommand(const std::string &line) {
+bool IsPipeClientAdmin(HANDLE pipe) {
+    if (!ImpersonateNamedPipeClient(pipe)) {
+        return false;
+    }
+    BOOL isAdmin = FALSE;
+    BOOL isSystem = FALSE;
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    PSID adminSid = nullptr;
+    PSID sysSid = nullptr;
+    if (AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                 DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &adminSid)) {
+        CheckTokenMembership(nullptr, adminSid, &isAdmin);
+        FreeSid(adminSid);
+    }
+    if (AllocateAndInitializeSid(&ntAuth, 1, SECURITY_LOCAL_SYSTEM_RID,
+                                 0, 0, 0, 0, 0, 0, 0, &sysSid)) {
+        CheckTokenMembership(nullptr, sysSid, &isSystem);
+        FreeSid(sysSid);
+    }
+    RevertToSelf();
+    return (isAdmin != FALSE) || (isSystem != FALSE);
+}
+
+std::string HandlePipeCommand(const std::string &line, bool callerIsAdmin) {
     core::JsonValue req;
     core::JsonValue resp = core::JsonValue::MakeObject();
     if (!core::ParseJson(line, req) || !req.IsObject()) {
@@ -117,6 +140,11 @@ std::string HandlePipeCommand(const std::string &line) {
         resp["rtt_ms"] = tb.rttMs;
         resp["is_metered"] = tb.isMetered;
     } else if (cmd == "reload_server_config") {
+        if (!callerIsAdmin) {
+            resp["ok"] = false;
+            resp["error"] = "access_denied";
+            return core::SerializeJson(resp, false) + "\n";
+        }
         AdminSettings adm = LoadAdminSettings();
         g_operatingMode = adm.operatingMode;
         g_tbClient.UpdateConfig(adm.turnBuckleEnabled, adm.turnBucklePipeName);
@@ -133,6 +161,11 @@ std::string HandlePipeCommand(const std::string &line) {
         }
         resp["reloaded"] = true;
     } else if (cmd == "trigger_reindex") {
+        if (!callerIsAdmin) {
+            resp["ok"] = false;
+            resp["error"] = "access_denied";
+            return core::SerializeJson(resp, false) + "\n";
+        }
         g_syncServer.TriggerReindex();
         resp["reindexing"] = true;
     } else if (cmd == "get_server_metrics") {
@@ -208,7 +241,8 @@ DWORD WINAPI PipeServerThreadProc(LPVOID /*param*/) {
         size_t nl = req.find('\n');
         if (nl != std::string::npos) req.resize(nl);
         if (!req.empty()) {
-            std::string reply = HandlePipeCommand(req);
+            bool callerAdmin = IsPipeClientAdmin(pipe);
+            std::string reply = HandlePipeCommand(req, callerAdmin);
             DWORD wr = 0;
             WriteFile(pipe, reply.data(), static_cast<DWORD>(reply.size()), &wr, nullptr);
             FlushFileBuffers(pipe);
