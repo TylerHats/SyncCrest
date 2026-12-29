@@ -811,8 +811,12 @@ InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
     }
 
     SetProgressStep(progressHwnd, 90, L"Launching SyncCrest...");
-    if (opts.launchAfter) {
-        LaunchDeElevatedAsInteractiveUser(appExe, dir);
+    if (opts.launchAfter && !(opts.operatingMode == 2 && opts.serverHeadless)) {
+        if (opts.operatingMode == 1 && !opts.silent) {
+            ShellExecuteW(nullptr, L"open", appExe.c_str(), L"--setup-wizard", dir.c_str(), SW_SHOWNORMAL);
+        } else {
+            LaunchDeElevatedAsInteractiveUser(appExe, dir);
+        }
     }
 
     SetProgressStep(progressHwnd, 100, L"Installation complete.");
@@ -1004,9 +1008,49 @@ LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                                              inst, nullptr);
             applyFont(btnBrowse, g_inst.uiFont);
 
+            HWND grpMode = CreateWindowExW(0, L"BUTTON", L"Install Role / Mode",
+                                           WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                           S(16, d), S(246, d), S(456, d), S(88, d), hwnd,
+                                           nullptr, inst, nullptr);
+            applyFont(grpMode, g_inst.boldFont);
+
+            HWND cbMode = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                                          S(28, d), S(268, d), S(432, d), S(120, d), hwnd,
+                                          reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CB_MODE)),
+                                          inst, nullptr);
+            applyFont(cbMode, g_inst.uiFont);
+            SendMessageW(cbMode, CB_ADDSTRING, 0,
+                         reinterpret_cast<LPARAM>(L"Standard Client (Offline Files / CSC — Default)"));
+            SendMessageW(cbMode, CB_ADDSTRING, 0,
+                         reinterpret_cast<LPARAM>(L"Enhanced Client (SyncCrest Server Sync)"));
+            SendMessageW(cbMode, CB_ADDSTRING, 0,
+                         reinterpret_cast<LPARAM>(L"SyncCrest Server (Indexer + Streaming Host)"));
+            SendMessageW(cbMode, CB_SETCURSEL, g_inst.opts.operatingMode, 0);
+
+            HWND edSrv = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", g_inst.opts.serverHost.c_str(),
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                         S(28, d), S(298, d), S(220, d), S(24, d), hwnd,
+                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_SERVER_HOST)),
+                                         inst, nullptr);
+            applyFont(edSrv, g_inst.uiFont);
+            SendMessageW(edSrv, EM_SETCUEBANNER, TRUE,
+                         reinterpret_cast<LPARAM>(L"Server host (optional)"));
+            EnableWindow(edSrv, g_inst.opts.operatingMode == 1);
+
+            HWND chkHeadless = CreateWindowExW(0, L"BUTTON", L"Headless / Backend Only",
+                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                               S(260, d), S(300, d), S(200, d), S(22, d), hwnd,
+                                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_HEADLESS)),
+                                               inst, nullptr);
+            applyFont(chkHeadless, g_inst.uiFont);
+            SendMessageW(chkHeadless, BM_SETCHECK,
+                         g_inst.opts.serverHeadless ? BST_CHECKED : BST_UNCHECKED, 0);
+            EnableWindow(chkHeadless, g_inst.opts.operatingMode == 2);
+
             HWND grpOpts = CreateWindowExW(0, L"BUTTON", L"Installation Options",
                                            WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                           S(16, d), S(246, d), S(456, d), S(116, d), hwnd,
+                                           S(16, d), S(342, d), S(456, d), S(116, d), hwnd,
                                            nullptr, inst, nullptr);
             applyFont(grpOpts, g_inst.boldFont);
 
@@ -1021,47 +1065,47 @@ LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 return h;
             };
 
-            addChk(L"Start automatically for all users at Windows logon", IDC_CHK_STARTUP, 268,
+            addChk(L"Start automatically for all users at Windows logon", IDC_CHK_STARTUP, 364,
                    g_inst.opts.addStartup);
-            addChk(L"Create Start Menu shortcuts (All Users)", IDC_CHK_SHORTCUT, 291,
+            addChk(L"Create Start Menu shortcuts (All Users)", IDC_CHK_SHORTCUT, 387,
                    g_inst.opts.addShortcut);
 
             if (g_inst.csc.enabled) {
-                addChk(L"Windows Offline Files (CSC) is already enabled", IDC_CHK_ENABLE_CSC, 314,
+                addChk(L"Windows Offline Files (CSC) is already enabled", IDC_CHK_ENABLE_CSC, 410,
                        true, false);
             } else {
                 addChk(L"Enable Windows Offline Files (CSC) automatically if disabled",
-                       IDC_CHK_ENABLE_CSC, 314, g_inst.opts.enableCscIfDisabled,
-                       g_inst.csc.apiAvailable);
+                       IDC_CHK_ENABLE_CSC, 410, g_inst.opts.enableCscIfDisabled,
+                       g_inst.csc.apiAvailable && g_inst.opts.operatingMode == 0);
             }
 
             addChk(L"Launch SyncCrest when setup finishes", IDC_CHK_LAUNCH,
-                   337, g_inst.opts.launchAfter);
+                   433, g_inst.opts.launchAfter);
 
             HWND lblProg = CreateWindowExW(0, L"STATIC", L"Ready to install.",
                                            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-                                           S(18, d), S(372, d), S(452, d), S(18, d), hwnd,
+                                           S(18, d), S(468, d), S(452, d), S(18, d), hwnd,
                                            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LBL_PROGRESS)),
                                            inst, nullptr);
             applyFont(lblProg, g_inst.uiFont);
 
             HWND prog = CreateWindowExW(0, PROGRESS_CLASSW, nullptr,
                                         WS_CHILD | WS_VISIBLE,
-                                        S(16, d), S(393, d), S(456, d), S(16, d), hwnd,
+                                        S(16, d), S(489, d), S(456, d), S(16, d), hwnd,
                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROGRESS)),
                                         inst, nullptr);
             SendMessageW(prog, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
             HWND btnInstall = CreateWindowExW(0, L"BUTTON", L"Install",
                                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                              S(284, d), S(422, d), S(90, d), S(28, d), hwnd,
+                                              S(284, d), S(518, d), S(90, d), S(28, d), hwnd,
                                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_INSTALL)),
                                               inst, nullptr);
             applyFont(btnInstall, g_inst.uiFont);
 
             HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                                             S(382, d), S(422, d), S(90, d), S(28, d), hwnd,
+                                             S(382, d), S(518, d), S(90, d), S(28, d), hwnd,
                                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CANCEL)),
                                              inst, nullptr);
             applyFont(btnCancel, g_inst.uiFont);
@@ -1111,14 +1155,39 @@ LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 }
                 return 0;
             }
+            if (id == IDC_CB_MODE && HIWORD(wParam) == CBN_SELCHANGE) {
+                int sel = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_CB_MODE, CB_GETCURSEL, 0, 0));
+                EnableWindow(GetDlgItem(hwnd, IDC_ED_SERVER_HOST), sel == 1);
+                EnableWindow(GetDlgItem(hwnd, IDC_CHK_HEADLESS), sel == 2);
+                if (!g_inst.csc.enabled) {
+                    EnableWindow(GetDlgItem(hwnd, IDC_CHK_ENABLE_CSC), g_inst.csc.apiAvailable && sel == 0);
+                }
+                return 0;
+            }
             if (id == IDC_BTN_INSTALL && !g_inst.installing) {
                 wchar_t dirBuf[MAX_PATH * 2]{};
                 GetDlgItemTextW(hwnd, IDC_ED_INSTALL_DIR, dirBuf, ARRAYSIZE(dirBuf));
                 g_inst.opts.installDir = dirBuf;
+                int selMode = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_CB_MODE, CB_GETCURSEL, 0, 0));
+                if (selMode >= 0 && selMode <= 2) g_inst.opts.operatingMode = selMode;
+                g_inst.opts.serverHeadless = (IsDlgButtonChecked(hwnd, IDC_CHK_HEADLESS) == BST_CHECKED);
+                wchar_t srvBuf[256]{};
+                GetDlgItemTextW(hwnd, IDC_ED_SERVER_HOST, srvBuf, ARRAYSIZE(srvBuf));
+                if (srvBuf[0] != L'\0') {
+                    std::wstring sv = srvBuf;
+                    size_t col = sv.rfind(L':');
+                    if (col != std::wstring::npos && col > 0 && col + 1 < sv.size()) {
+                        g_inst.opts.serverHost = sv.substr(0, col);
+                        int p = _wtoi(sv.substr(col + 1).c_str());
+                        if (p >= 1 && p <= 65535) g_inst.opts.serverPort = p;
+                    } else {
+                        g_inst.opts.serverHost = sv;
+                    }
+                }
                 g_inst.opts.addStartup = (IsDlgButtonChecked(hwnd, IDC_CHK_STARTUP) == BST_CHECKED);
                 g_inst.opts.addShortcut = (IsDlgButtonChecked(hwnd, IDC_CHK_SHORTCUT) == BST_CHECKED);
                 g_inst.opts.enableCscIfDisabled =
-                    !g_inst.csc.enabled &&
+                    !g_inst.csc.enabled && g_inst.opts.operatingMode == 0 &&
                     (IsDlgButtonChecked(hwnd, IDC_CHK_ENABLE_CSC) == BST_CHECKED);
                 g_inst.opts.launchAfter = (IsDlgButtonChecked(hwnd, IDC_CHK_LAUNCH) == BST_CHECKED);
 
@@ -1392,7 +1461,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
 
     int cw = S(488, dpi);
-    int ch = S(464, dpi);
+    int ch = S(560, dpi);
     RECT rc{0, 0, cw, ch};
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
     int ww = rc.right - rc.left;

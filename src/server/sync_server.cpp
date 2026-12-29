@@ -223,8 +223,39 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
     }
 
     bool authed = false;
+    bool authedViaSspi = false;
     std::string authUser;
+    CredHandle sspiCred{};
+    bool hasSspiCred = false;
+    CtxtHandle sspiCtx{};
+    bool hasSspiCtx = false;
+    SecInvalidateHandle(&sspiCred);
+    SecInvalidateHandle(&sspiCtx);
     std::map<uint32_t, std::pair<std::wstring, std::wstring>> activeUploads;  // streamId -> (tmpPath, finalPath)
+
+    auto cleanupSspi = [&]() {
+        if (hasSspiCtx) {
+            DeleteSecurityContext(&sspiCtx);
+            SecInvalidateHandle(&sspiCtx);
+            hasSspiCtx = false;
+        }
+        if (hasSspiCred) {
+            FreeCredentialsHandle(&sspiCred);
+            SecInvalidateHandle(&sspiCred);
+            hasSspiCred = false;
+        }
+    };
+
+    auto runImpersonated = [&](auto &&fn) {
+        bool imp = false;
+        if (authedViaSspi && hasSspiCtx) {
+            imp = (ImpersonateSecurityContext(&sspiCtx) == SEC_E_OK);
+        }
+        fn();
+        if (imp) {
+            RevertSecurityContext(&sspiCtx);
+        }
+    };
 
     core::WireFrame f;
     while (running_.load() && tls.RecvFrame(f)) {
@@ -258,6 +289,80 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
             core::WireFrame pong = core::BuildFrame(core::FrameType::Pong, f.header.streamId,
                                                     f.payload.data(), f.payload.size());
             tls.SendFrame(pong);
+            continue;
+        }
+
+        if (f.header.type == core::FrameType::AuthSspiStep) {
+            if (localCfg.authMode != "sspi" && localCfg.authMode != "both") {
+                core::JsonValue err = core::JsonValue::MakeObject();
+                err["ok"] = false;
+                err["error"] = "sspi_disabled";
+                sendJson(core::FrameType::AuthErr, f.header.streamId, err, core::FLAG_ERROR);
+                continue;
+            }
+            if (!hasSspiCred) {
+                TimeStamp ts{};
+                SECURITY_STATUS st = AcquireCredentialsHandleW(
+                    nullptr, const_cast<LPWSTR>(L"Negotiate"), SECPKG_CRED_INBOUND,
+                    nullptr, nullptr, nullptr, nullptr, &sspiCred, &ts);
+                if (st != SEC_E_OK) {
+                    core::JsonValue err = core::JsonValue::MakeObject();
+                    err["ok"] = false;
+                    err["error"] = "sspi_acquire_failed";
+                    sendJson(core::FrameType::AuthErr, f.header.streamId, err, core::FLAG_ERROR);
+                    continue;
+                }
+                hasSspiCred = true;
+            }
+
+            SecBuffer inBuf{static_cast<DWORD>(f.payload.size()), SECBUFFER_TOKEN,
+                            f.payload.empty() ? nullptr : f.payload.data()};
+            SecBufferDesc inDesc{SECBUFFER_VERSION, 1, &inBuf};
+            SecBuffer outBuf{0, SECBUFFER_TOKEN, nullptr};
+            SecBufferDesc outDesc{SECBUFFER_VERSION, 1, &outBuf};
+            ULONG ctxAttr = 0;
+            TimeStamp ts{};
+            SECURITY_STATUS st = AcceptSecurityContext(
+                &sspiCred, hasSspiCtx ? &sspiCtx : nullptr, &inDesc,
+                ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_CONNECTION,
+                SECURITY_NATIVE_DREP, &sspiCtx, &outDesc, &ctxAttr, &ts);
+
+            if (st == SEC_I_CONTINUE_NEEDED || st == SEC_E_OK) {
+                hasSspiCtx = true;
+            }
+            if (st == SEC_I_CONTINUE_NEEDED) {
+                core::WireFrame stepF = core::BuildFrame(
+                    core::FrameType::AuthSspiStep, f.header.streamId,
+                    static_cast<const uint8_t *>(outBuf.pvBuffer), outBuf.cbBuffer);
+                if (outBuf.pvBuffer) FreeContextBuffer(outBuf.pvBuffer);
+                tls.SendFrame(stepF);
+                continue;
+            }
+            if (outBuf.pvBuffer) FreeContextBuffer(outBuf.pvBuffer);
+            if (st == SEC_E_OK) {
+                SecPkgContext_NamesW names{};
+                if (QueryContextAttributesW(&sspiCtx, SECPKG_ATTR_NAMES, &names) == SEC_E_OK &&
+                    names.sUserName) {
+                    std::wstring fullUser = names.sUserName;
+                    FreeContextBuffer(names.sUserName);
+                    size_t bs = fullUser.find_last_of(L'\\');
+                    std::wstring shortUser = (bs == std::wstring::npos) ? fullUser : fullUser.substr(bs + 1);
+                    authUser = WideToUtf8Srv(shortUser);
+                }
+                authed = true;
+                authedViaSspi = true;
+                core::JsonValue ok = core::JsonValue::MakeObject();
+                ok["ok"] = true;
+                ok["username"] = authUser;
+                ok["method"] = "sspi";
+                sendJson(core::FrameType::AuthOk, f.header.streamId, ok);
+                continue;
+            }
+            cleanupSspi();
+            core::JsonValue err = core::JsonValue::MakeObject();
+            err["ok"] = false;
+            err["error"] = "sspi_rejected";
+            sendJson(core::FrameType::AuthErr, f.header.streamId, err, core::FLAG_ERROR);
             continue;
         }
 
@@ -330,7 +435,10 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
                 continue;
             }
             uint64_t curSeq = 0;
-            auto entries = indexer_.GetDeltaSince(sc, root, sinceSeq, curSeq);
+            std::vector<IndexEntry> entries;
+            runImpersonated([&]() {
+                entries = indexer_.GetDeltaSince(sc, root, sinceSeq, curSeq);
+            });
             core::JsonValue resp = core::JsonValue::MakeObject();
             resp["share_id"] = shareId;
             resp["cursor"] = curSeq;
@@ -509,6 +617,7 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
     for (const auto &kv : activeUploads) {
         DeleteFileW(kv.second.first.c_str());
     }
+    cleanupSspi();
 }
 
 }  // namespace synccrest::server

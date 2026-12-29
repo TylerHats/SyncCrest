@@ -90,6 +90,10 @@ echo "=== [4/7] Building SyncCrest.exe, SyncCrestSvc.exe, and Uninstall.exe ==="
   src/common/tls_schannel.cpp \
   src/server/server_config.cpp \
   src/server/server_gui.cpp \
+  src/enhanced/cfapi_provider.cpp \
+  src/enhanced/sync_client.cpp \
+  src/enhanced/enhanced_monitor.cpp \
+  src/enhanced/setup_wizard.cpp \
   "$BUILD_DIR/app_res.o" \
   "${COMMON_LDFLAGS[@]}" \
   -lgdiplus -lole32 -loleaut32 -lwbemuuid -luuid -lcomctl32 -lcomdlg32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -liphlpapi -lwinhttp -ldwmapi -luxtheme -lcrypt32 -lsecur32 -lbcrypt \

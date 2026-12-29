@@ -18,6 +18,8 @@
 #include "../common/netcache_policy.h"
 #include "../common/theme_helper.h"
 #include "../common/turnbuckle_client.h"
+#include "../enhanced/enhanced_monitor.h"
+#include "../enhanced/setup_wizard.h"
 #include "../server/server_gui.h"
 #include "activity_dialog.h"
 #include "admin_settings_dialog.h"
@@ -96,7 +98,18 @@ struct AppState {
     UINT msgTaskbarCreated = 0;
 
     AppSettings settings;
-    SyncMonitor monitor;
+    SyncMonitor cscMonitor;
+    enhanced::EnhancedSyncMonitor enhancedMonitor;
+    ISyncBackend *activeMonitor() {
+        return (settings.admin.operatingMode == MODE_ENHANCED)
+                   ? static_cast<ISyncBackend *>(&enhancedMonitor)
+                   : static_cast<ISyncBackend *>(&cscMonitor);
+    }
+    const ISyncBackend *activeMonitor() const {
+        return (settings.admin.operatingMode == MODE_ENHANCED)
+                   ? static_cast<const ISyncBackend *>(&enhancedMonitor)
+                   : static_cast<const ISyncBackend *>(&cscMonitor);
+    }
     TurnBuckleClient turnBuckle;
     core::TurnBuckleSnapshot latestTbSnap;
     SyncSnapshot latestSnap;
@@ -816,7 +829,7 @@ std::vector<SyncActivityEntry> CurrentActivityEntries() {
     if (g_app.demoMode) {
         return MakeDemoActivityEntries();
     }
-    return g_app.monitor.GetActivityLog();
+    return g_app.activeMonitor()->GetActivityLog();
 }
 
 SettingsDialogContext BuildSettingsContext(const SyncSnapshot &snap) {
@@ -824,6 +837,7 @@ SettingsDialogContext BuildSettingsContext(const SyncSnapshot &snap) {
     ctx.detectedSharesText = snap.detectedSharesText;
     ctx.detectedHosts = snap.detectedHosts;
     ctx.monitoredFolderPaths = snap.monitoredFolderPaths;
+    ctx.pinnedLocations = g_app.activeMonitor()->GetPinnedLocations();
     ctx.turnBuckle = g_app.latestTbSnap;
     ctx.activeTunnelProfile = snap.activeTunnelProfile;
     ctx.demoMode = g_app.demoMode;
@@ -1165,8 +1179,8 @@ void TogglePauseSync() {
         ApplySnapshotToAnimationTargets(g_app.latestSnap);
         return;
     }
-    bool nextPaused = !g_app.monitor.IsPaused();
-    g_app.monitor.SetPaused(nextPaused);
+    bool nextPaused = !g_app.activeMonitor()->IsPaused();
+    g_app.activeMonitor()->SetPaused(nextPaused);
 
     SyncSnapshot opt = g_app.latestSnap;
     opt.paused = nextPaused;
@@ -1208,7 +1222,7 @@ void TriggerSyncNow() {
         g_app.demoPhase = 1;
         return;
     }
-    g_app.monitor.TriggerManualSync();
+    g_app.activeMonitor()->TriggerManualSync();
 
     SyncSnapshot opt = g_app.latestSnap;
     opt.paused = false;
@@ -1575,7 +1589,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             } else {
                 RegisterNetworkChangeListener(hwnd);
                 RegisterSessionChangeListener(hwnd);
-                g_app.monitor.Start(hwnd, g_app.settings);
+                g_app.activeMonitor()->Start(hwnd, g_app.settings);
                 bool tbOn = g_app.settings.admin.turnBuckleEnabled &&
                             g_app.settings.turnBuckleUserEnabled;
                 g_app.turnBuckle.Start(
@@ -1747,9 +1761,9 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case WM_POWERBROADCAST: {
             if (!g_app.demoMode) {
                 if (wParam == SC_PBT_APMSUSPEND) {
-                    g_app.monitor.OnSystemSuspend();
+                    g_app.activeMonitor()->OnSystemSuspend();
                 } else if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
-                    g_app.monitor.OnSystemWake();
+                    g_app.activeMonitor()->OnSystemWake();
                     EnforceDesktopZOrder();
                 }
             }
@@ -1760,7 +1774,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             if (!g_app.demoMode &&
                 (wParam == SC_WTS_SESSION_UNLOCK || wParam == SC_WTS_SESSION_LOGON ||
                  wParam == SC_WTS_CONSOLE_CONNECT || wParam == SC_WTS_REMOTE_CONNECT)) {
-                g_app.monitor.OnSessionUnlock();
+                g_app.activeMonitor()->OnSessionUnlock();
                 EnforceDesktopZOrder();
             }
             return 0;
@@ -1768,7 +1782,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
         case WM_APP_NET_CHANGE: {
             if (!g_app.demoMode) {
-                g_app.monitor.OnNetworkInterfaceChanged();
+                g_app.activeMonitor()->OnNetworkInterfaceChanged();
             }
             return 0;
         }
@@ -1783,7 +1797,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 }
                 UpdateShutdownBlockReasonFromSnapshot(g_app.latestSnap);
                 if (g_app.latestSnap.serverReachable) {
-                    g_app.monitor.TriggerTargetedUploadNow();
+                    g_app.activeMonitor()->TriggerTargetedUploadNow();
                 }
                 return FALSE;
             }
@@ -1827,7 +1841,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
 
         case WM_APP_SYNC_UPDATE: {
-            SyncSnapshot snap = g_app.monitor.GetSnapshot();
+            SyncSnapshot snap = g_app.activeMonitor()->GetSnapshot();
             ApplySnapshotToAnimationTargets(snap);
             return 0;
         }
@@ -1888,7 +1902,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             auto *req = reinterpret_cast<PendingResolveJob *>(lParam);
             if (req) {
                 if (!g_app.demoMode) {
-                    g_app.monitor.ResolveConflicts(req->paths, req->policy);
+                    g_app.activeMonitor()->ResolveConflicts(req->paths, req->policy);
                 } else {
                     SyncSnapshot snap = g_app.latestSnap;
                     bool checkSafe = (req->policy == CONFLICT_KEEP_LATEST ||
@@ -1963,7 +1977,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 if (wParam != 0) {
                     SaveSettings(g_app.settings);
                     if (!g_app.demoMode) {
-                        g_app.monitor.UpdateSettings(g_app.settings);
+                        g_app.activeMonitor()->UpdateSettings(g_app.settings);
                         bool tbOn = g_app.settings.admin.turnBuckleEnabled &&
                                     g_app.settings.turnBuckleUserEnabled;
                         g_app.turnBuckle.UpdateConfig(tbOn, g_app.settings.admin.turnBucklePipeName);
@@ -1979,7 +1993,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 g_app.latestTbSnap = *tb;
                 delete tb;
                 if (!g_app.demoMode) {
-                    g_app.monitor.OnTurnBuckleUpdate(g_app.latestTbSnap);
+                    g_app.activeMonitor()->OnTurnBuckleUpdate(g_app.latestTbSnap);
                 }
                 if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
                     UpdateSettingsDialogSharesInfo(g_app.settingsHwnd,
@@ -1995,15 +2009,16 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
 
         case WM_APP_SETTINGS_OPEN_WIZARD: {
-            MessageBoxW(hwnd,
-                        L"The Setup / Redirect Wizard is available in Enhanced Client mode.",
-                        L"SyncCrest", MB_ICONINFORMATION | MB_OK);
+            enhanced::RunSetupWizardModal(g_app.settingsHwnd ? g_app.settingsHwnd : hwnd);
             return 0;
         }
 
         case WM_APP_SETTINGS_UNPIN_PATH: {
             auto *p = reinterpret_cast<std::wstring *>(lParam);
-            delete p;
+            if (p) {
+                g_app.activeMonitor()->UnpinLocation(*p, true);
+                delete p;
+            }
             return 0;
         }
 
@@ -2054,7 +2069,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 g_app.activityHwnd = nullptr;
             }
             g_app.turnBuckle.Stop();
-            g_app.monitor.Stop();
+            g_app.activeMonitor()->Stop();
             PostQuitMessage(0);
             return 0;
         }
@@ -2124,6 +2139,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool wantSettings = argv && HasCmdFlag(argc, argv, L"--settings");
     bool wantAdminSettings = argv && HasCmdFlag(argc, argv, L"--admin-settings");
     bool wantServerUi = argv && HasCmdFlag(argc, argv, L"--server-ui");
+    bool wantSetupWizard = argv && HasCmdFlag(argc, argv, L"--setup-wizard");
     bool wantDetailsDemo = argv && HasCmdFlag(argc, argv, L"--details-demo");
     bool wantActivityDemo = argv && HasCmdFlag(argc, argv, L"--activity-demo");
     bool wantStatusJson = argv && HasCmdFlag(argc, argv, L"--status-json");
@@ -2152,6 +2168,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         InitCommonControls();
         InitDarkModeMenuSupport();
         int rc = RunAdminSettingsDialogModal(nullptr);
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        return rc;
+    }
+
+    if (wantSetupWizard) {
+        HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        InitCommonControls();
+        InitDarkModeMenuSupport();
+        int rc = enhanced::RunSetupWizardModal(nullptr);
         if (SUCCEEDED(comHr)) CoUninitialize();
         return rc;
     }
