@@ -79,13 +79,14 @@ echo "=== [4/7] Building SyncCrest.exe and Uninstall.exe ==="
   src/app/sync_monitor.cpp \
   src/app/renderer.cpp \
   src/app/settings_dialog.cpp \
+  src/app/admin_settings_dialog.cpp \
   src/app/details_dialog.cpp \
   src/app/activity_dialog.cpp \
   src/app/update_checker.cpp \
   src/common/turnbuckle_client.cpp \
   "$BUILD_DIR/app_res.o" \
   "${COMMON_LDFLAGS[@]}" \
-  -lgdiplus -lole32 -loleaut32 -lwbemuuid -luuid -lcomctl32 -lcomdlg32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -liphlpapi -lwinhttp -ldwmapi -luxtheme \
+  -lgdiplus -lole32 -loleaut32 -lwbemuuid -luuid -lcomctl32 -lcomdlg32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -liphlpapi -lwinhttp -ldwmapi -luxtheme -lcrypt32 \
   -o "$DIST_DIR/SyncCrest.exe"
 
 "$CXX" "${COMMON_CXXFLAGS[@]}" \

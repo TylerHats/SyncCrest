@@ -17,7 +17,9 @@
 #include "../common/csc_helper.h"
 #include "../common/netcache_policy.h"
 #include "../common/theme_helper.h"
+#include "../common/turnbuckle_client.h"
 #include "activity_dialog.h"
+#include "admin_settings_dialog.h"
 #include "details_dialog.h"
 #include "renderer.h"
 #include "settings.h"
@@ -36,6 +38,7 @@ constexpr UINT IDT_DEMO_STEP = 4;
 
 constexpr UINT WM_APP_TRAY_ICON = WM_APP + 105;
 constexpr UINT WM_APP_NET_CHANGE = WM_APP + 106;
+constexpr UINT WM_APP_TURNBUCKLE_UPDATE = WM_APP + 107;
 constexpr UINT TRAY_ICON_ID = 1;
 
 enum MenuCmds : UINT {
@@ -48,6 +51,7 @@ enum MenuCmds : UINT {
     IDM_OPEN_SYNC_CENTER = 2005,
     IDM_LOCK_POS = 2006,
     IDM_SETTINGS = 2007,
+    IDM_ADMIN_SETTINGS = 2013,
     IDM_CHECK_UPDATES = 2011,
     IDM_ABOUT = 2008,
     IDM_EXIT = 2009
@@ -92,6 +96,8 @@ struct AppState {
 
     AppSettings settings;
     SyncMonitor monitor;
+    TurnBuckleClient turnBuckle;
+    core::TurnBuckleSnapshot latestTbSnap;
     SyncSnapshot latestSnap;
 
     // Animated render state
@@ -812,6 +818,17 @@ std::vector<SyncActivityEntry> CurrentActivityEntries() {
     return g_app.monitor.GetActivityLog();
 }
 
+SettingsDialogContext BuildSettingsContext(const SyncSnapshot &snap) {
+    SettingsDialogContext ctx;
+    ctx.detectedSharesText = snap.detectedSharesText;
+    ctx.detectedHosts = snap.detectedHosts;
+    ctx.monitoredFolderPaths = snap.monitoredFolderPaths;
+    ctx.turnBuckle = g_app.latestTbSnap;
+    ctx.activeTunnelProfile = snap.activeTunnelProfile;
+    ctx.demoMode = g_app.demoMode;
+    return ctx;
+}
+
 void ApplySnapshotToAnimationTargets(const SyncSnapshot &snap) {
     RenderFrameState prevFrame = g_app.curFrame;
     g_app.latestSnap = snap;
@@ -829,8 +846,7 @@ void ApplySnapshotToAnimationTargets(const SyncSnapshot &snap) {
     MaybeSendTransitionNotifications(snap);
 
     if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
-        UpdateSettingsDialogSharesInfo(g_app.settingsHwnd, snap.detectedSharesText,
-                                       snap.detectedHosts);
+        UpdateSettingsDialogSharesInfo(g_app.settingsHwnd, BuildSettingsContext(snap));
     }
     if (g_app.detailsHwnd && IsWindow(g_app.detailsHwnd)) {
         UpdateDetailsDialogSnapshot(g_app.detailsHwnd, snap);
@@ -899,8 +915,7 @@ void OpenOrFocusSettings() {
         return;
     }
     g_app.settingsHwnd = OpenSettingsDialog(g_app.hwnd, g_app.settings,
-                                            g_app.latestSnap.detectedSharesText,
-                                            g_app.latestSnap.detectedHosts, g_app.demoMode);
+                                            BuildSettingsContext(g_app.latestSnap));
 }
 
 void OpenOrFocusDetails() {
@@ -1273,6 +1288,7 @@ void ShowContextMenu(POINT screenPt) {
     }
     AppendMenuW(menu, lockFlags, IDM_LOCK_POS, L"&Lock Position");
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Se&ttings...");
+    AppendMenuW(menu, MF_STRING, IDM_ADMIN_SETTINGS, L"Ad&ministrator Settings...");
     AppendMenuW(menu, MF_STRING, IDM_CHECK_UPDATES, L"Check for &Updates...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_ABOUT, L"&About...");
@@ -1311,6 +1327,9 @@ void ShowContextMenu(POINT screenPt) {
             break;
         case IDM_SETTINGS:
             OpenOrFocusSettings();
+            break;
+        case IDM_ADMIN_SETTINGS:
+            OpenOrLaunchAdminSettings(g_app.hwnd);
             break;
         case IDM_CHECK_UPDATES:
             TriggerCheckForUpdates(nullptr);
@@ -1556,6 +1575,17 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 RegisterNetworkChangeListener(hwnd);
                 RegisterSessionChangeListener(hwnd);
                 g_app.monitor.Start(hwnd, g_app.settings);
+                bool tbOn = g_app.settings.admin.turnBuckleEnabled &&
+                            g_app.settings.turnBuckleUserEnabled;
+                g_app.turnBuckle.Start(
+                    tbOn, g_app.settings.admin.turnBucklePipeName,
+                    [hwnd](const core::TurnBuckleSnapshot &tb) {
+                        auto *copy = new core::TurnBuckleSnapshot(tb);
+                        if (!PostMessageW(hwnd, WM_APP_TURNBUCKLE_UPDATE, 0,
+                                          reinterpret_cast<LPARAM>(copy))) {
+                            delete copy;
+                        }
+                    });
             }
             return 0;
         }
@@ -1933,9 +1963,46 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                     SaveSettings(g_app.settings);
                     if (!g_app.demoMode) {
                         g_app.monitor.UpdateSettings(g_app.settings);
+                        bool tbOn = g_app.settings.admin.turnBuckleEnabled &&
+                                    g_app.settings.turnBuckleUserEnabled;
+                        g_app.turnBuckle.UpdateConfig(tbOn, g_app.settings.admin.turnBucklePipeName);
                     }
                 }
             }
+            return 0;
+        }
+
+        case WM_APP_TURNBUCKLE_UPDATE: {
+            auto *tb = reinterpret_cast<core::TurnBuckleSnapshot *>(lParam);
+            if (tb) {
+                g_app.latestTbSnap = *tb;
+                delete tb;
+                if (!g_app.demoMode) {
+                    g_app.monitor.OnTurnBuckleUpdate(g_app.latestTbSnap);
+                }
+                if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
+                    UpdateSettingsDialogSharesInfo(g_app.settingsHwnd,
+                                                   BuildSettingsContext(g_app.latestSnap));
+                }
+            }
+            return 0;
+        }
+
+        case WM_APP_SETTINGS_OPEN_ADMIN: {
+            OpenOrLaunchAdminSettings(g_app.settingsHwnd ? g_app.settingsHwnd : hwnd);
+            return 0;
+        }
+
+        case WM_APP_SETTINGS_OPEN_WIZARD: {
+            MessageBoxW(hwnd,
+                        L"The Setup / Redirect Wizard is available in Enhanced Client mode.",
+                        L"SyncCrest", MB_ICONINFORMATION | MB_OK);
+            return 0;
+        }
+
+        case WM_APP_SETTINGS_UNPIN_PATH: {
+            auto *p = reinterpret_cast<std::wstring *>(lParam);
+            delete p;
             return 0;
         }
 
@@ -1985,6 +2052,7 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 DestroyWindow(g_app.activityHwnd);
                 g_app.activityHwnd = nullptr;
             }
+            g_app.turnBuckle.Stop();
             g_app.monitor.Stop();
             PostQuitMessage(0);
             return 0;
@@ -2053,6 +2121,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     bool wantExit = argv && HasCmdFlag(argc, argv, L"--exit");
     bool wantSettings = argv && HasCmdFlag(argc, argv, L"--settings");
+    bool wantAdminSettings = argv && HasCmdFlag(argc, argv, L"--admin-settings");
     bool wantDetailsDemo = argv && HasCmdFlag(argc, argv, L"--details-demo");
     bool wantActivityDemo = argv && HasCmdFlag(argc, argv, L"--activity-demo");
     bool wantStatusJson = argv && HasCmdFlag(argc, argv, L"--status-json");
@@ -2074,6 +2143,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (wantExit) {
         StopRunningWidgetInstances(3500);
         return 0;
+    }
+
+    if (wantAdminSettings) {
+        HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        InitCommonControls();
+        InitDarkModeMenuSupport();
+        int rc = RunAdminSettingsDialogModal(nullptr);
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        return rc;
     }
 
     if (wantStatusJson) {

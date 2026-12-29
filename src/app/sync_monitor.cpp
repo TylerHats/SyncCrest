@@ -3250,6 +3250,28 @@ void SyncMonitor::OnNetworkInterfaceChanged() {
     }
 }
 
+void SyncMonitor::OnTurnBuckleUpdate(const core::TurnBuckleSnapshot &snap) {
+    bool triggerReconnect = false;
+    EnterCriticalSection(&cs_);
+    bool nowConn = snap.IsConnected();
+    if (nowConn && !prevTurnBuckleConnected_ && settings_.syncOnReconnect &&
+        InterlockedCompareExchange(&paused_, 0, 0) == 0) {
+        triggerReconnect = true;
+    }
+    prevTurnBuckleConnected_ = nowConn;
+    turnBuckle_ = snap;
+    snapshot_.turnBuckle = snap;
+    LeaveCriticalSection(&cs_);
+
+    if (triggerReconnect) {
+        OnNetworkInterfaceChanged();
+        ArmDeferredSync(L"TurnBuckle VPN connected");
+    } else if (pollWakeEvent_) {
+        SetEvent(pollWakeEvent_);
+    }
+    PostUpdate();
+}
+
 void SyncMonitor::OnComEventWake(bool networkOrReconnect, LPCWSTR conflictPathAdded,
                                  LPCWSTR conflictPathRemoved, int conflictSyncState) {
     InterlockedExchange(&comEventDirty_, 1);
@@ -3571,6 +3593,9 @@ void SyncMonitor::OnComSyncProgress(int completed, int total, LPCWSTR currentFil
 SyncSnapshot SyncMonitor::GetSnapshot() const {
     EnterCriticalSection(&cs_);
     SyncSnapshot copy = snapshot_;
+    copy.operatingMode = MODE_CSC;
+    copy.turnBuckle = turnBuckle_;
+    copy.monitoredFolderPaths = copy.targetPaths;
     LeaveCriticalSection(&cs_);
     return copy;
 }
@@ -5143,7 +5168,10 @@ bool QueryOneShotStatusJson(const AppSettings &settings, std::string &outJson) {
     } else {
         j += ",\"smbRttMs\":-1";
     }
-    j += ",\"instantUploadOnEdit\":";
+    j += ",\"operatingMode\":\"";
+    j += (settings.admin.operatingMode == MODE_ENHANCED ? "enhanced" :
+          settings.admin.operatingMode == MODE_SERVER ? "server" : "csc");
+    j += "\",\"instantUploadOnEdit\":";
     j += (settings.instantUploadOnEdit ? "true" : "false");
     j += ",\"uploadDebounceSeconds\":" + std::to_string(settings.uploadDebounceSeconds);
     j += ",\"useSyncCenterForManualSync\":";

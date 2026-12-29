@@ -5,7 +5,10 @@
 #include <string>
 #include <vector>
 
+#include "../core/tunnel_tuner.h"
+#include "../core/turnbuckle_protocol.h"
 #include "settings.h"
+#include "sync_backend.h"
 #include "sync_logic.h"
 
 namespace synccrest {
@@ -88,32 +91,39 @@ struct SyncSnapshot {
     std::wstring currentSyncFile;
     std::vector<std::wstring> detectedHosts;
     std::vector<std::wstring> targetPaths;
+    std::vector<std::wstring> monitoredFolderPaths;
     std::vector<PendingFileItem> pendingItems;
+
+    // v2.0 mode, TurnBuckle & adaptive tunnel telemetry
+    int operatingMode = MODE_CSC;
+    core::TurnBuckleSnapshot turnBuckle;
+    core::TunnelProfile activeTunnelProfile;
 };
 
-class SyncMonitor {
+class SyncMonitor : public ISyncBackend {
 public:
     SyncMonitor();
-    ~SyncMonitor();
+    ~SyncMonitor() override;
 
     SyncMonitor(const SyncMonitor &) = delete;
     SyncMonitor &operator=(const SyncMonitor &) = delete;
 
-    bool Start(HWND notifyHwnd, const AppSettings &initialSettings);
-    void Stop();
+    bool Start(HWND notifyHwnd, const AppSettings &initialSettings) override;
+    void Stop() override;
 
-    void UpdateSettings(const AppSettings &settings);
-    void TriggerManualSync();
-    void TriggerTargetedUploadNow();
-    void ResolveConflicts(const std::vector<std::wstring> &paths, int policy);
-    void SetPaused(bool paused);
-    bool IsPaused() const;
-    void OnSystemSuspend();
-    void OnSystemWake();
-    void OnSessionUnlock();
-    void OnNetworkInterfaceChanged();
-    SyncSnapshot GetSnapshot() const;
-    std::vector<SyncActivityEntry> GetActivityLog() const;
+    void UpdateSettings(const AppSettings &settings) override;
+    void TriggerManualSync() override;
+    void TriggerTargetedUploadNow() override;
+    void ResolveConflicts(const std::vector<std::wstring> &paths, int policy) override;
+    void SetPaused(bool paused) override;
+    bool IsPaused() const override;
+    void OnSystemSuspend() override;
+    void OnSystemWake() override;
+    void OnSessionUnlock() override;
+    void OnNetworkInterfaceChanged() override;
+    void OnTurnBuckleUpdate(const core::TurnBuckleSnapshot &snap) override;
+    SyncSnapshot GetSnapshot() const override;
+    std::vector<SyncActivityEntry> GetActivityLog() const override;
 
 private:
     friend class CscEventsSink;
@@ -206,6 +216,8 @@ private:
     bool hasProbeResult_ = false;
 
     std::wstring activeSyncFile_;
+    core::TurnBuckleSnapshot turnBuckle_;
+    bool prevTurnBuckleConnected_ = false;
     bool awaitingInitialCatchUp_ = true;
     bool prevReachable_ = false;
     bool hasPrevReachable_ = false;

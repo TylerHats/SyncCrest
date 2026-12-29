@@ -7,14 +7,13 @@
 #include <wchar.h>
 
 #include <algorithm>
-#include <cmath>
 #include <string>
 #include <vector>
 
 #include "../common/app_info.h"
-#include "../common/netcache_policy.h"
 #include "../common/theme_helper.h"
-#include "renderer.h"
+#include "../common/turnbuckle_client.h"
+#include "../core/pin_dedup.h"
 #include "sync_logic.h"
 #include "sync_monitor.h"
 
@@ -28,8 +27,19 @@ namespace {
 
 constexpr UINT WM_APP_RTT_UPDATE = WM_APP + 210;
 
+enum TabIndex : int {
+    TAB_APPEARANCE = 0,
+    TAB_SYNC_FOLDERS = 1,
+    TAB_NETWORK = 2
+};
+
 enum ControlIds : int {
-    // Left column - Visual & Display
+    // Tab bar buttons
+    IDC_TAB_APPEARANCE = 1100,
+    IDC_TAB_SYNC = 1101,
+    IDC_TAB_NETWORK = 1102,
+
+    // Tab 0: Appearance & Display
     IDC_CB_DISPLAY_MODE = 1000,
     IDC_CB_BG_STYLE = 1001,
     IDC_SL_OPACITY = 1002,
@@ -46,17 +56,17 @@ enum ControlIds : int {
     IDC_CHK_TEXT_SHADOW = 1013,
     IDC_CHK_SHOW_SPEED = 1014,
     IDC_CHK_SHOW_ETA = 1015,
-
-    // Left column - Position, Alerts & Shutdown Guard
     IDC_CHK_LOCK_POS = 1030,
     IDC_BTN_RESET_POS = 1031,
-    IDC_CHK_NOTIFICATIONS = 1032,
-    IDC_CHK_SHUTDOWN_GUARD = 1033,
-    IDC_LBL_SHUTDOWN_HINT = 1034,
 
-    // Right column - Monitoring & Auto-Sync
+    // Tab 1: Sync & Folders
+    IDC_LV_FOLDERS = 1200,
+    IDC_BTN_SETUP_WIZARD = 1201,
     IDC_ED_MONITOR_PATH = 1020,
-    IDC_LBL_DETECTED_SHARES = 1021,
+    IDC_LBL_MONITOR_PATH = 1202,
+    IDC_LV_PINNED = 1203,
+    IDC_LBL_PINNED_HDR = 1204,
+    IDC_BTN_UNPIN = 1205,
     IDC_ED_POLL_SEC = 1022,
     IDC_UD_POLL_SEC = 1023,
     IDC_CB_CONFLICT = 1024,
@@ -66,26 +76,25 @@ enum ControlIds : int {
     IDC_ED_DEBOUNCE_SEC = 1028,
     IDC_UD_DEBOUNCE_SEC = 1029,
     IDC_CHK_SYNC_CENTER_MANUAL = 1035,
+    IDC_CHK_USER_STARTUP = 1206,
+    IDC_CHK_NOTIFICATIONS = 1032,
+    IDC_CHK_SHUTDOWN_GUARD = 1033,
 
-    // Right column - Windows CSC / VPN Policy & Live RTT
+    // Tab 2: Network & Integrations
+    IDC_LBL_MODE_SUMMARY = 1300,
     IDC_LBL_SMB_RTT = 1050,
-    IDC_CB_CSC_SLOWLINK = 1051,
-    IDC_ED_CSC_LATENCY = 1052,
-    IDC_UD_CSC_LATENCY = 1053,
-    IDC_LBL_CSC_LATENCY_HINT = 1054,
-    IDC_CB_CSC_BGSYNC = 1055,
-    IDC_ED_CSC_BGMIN = 1056,
-    IDC_UD_CSC_BGMIN = 1057,
-    IDC_CHK_CSC_METERED = 1058,
-    IDC_BTN_APPLY_CSC_POLICY = 1059,
-    IDC_LBL_CSC_POLICY_STATUS = 1060,
+    IDC_LBL_TUNNEL_SUMMARY = 1301,
+    IDC_CHK_TB_USER_ENABLED = 1302,
+    IDC_LBL_TB_STATUS = 1303,
+    IDC_LBL_TB_HINT = 1304,
+    IDC_BTN_ADMIN_SETTINGS = 1305,
+    IDC_BTN_CHECK_UPDATES = 1044,
 
     // Footer buttons
     IDC_BTN_DEFAULTS = 1040,
     IDC_BTN_APPLY = 1041,
     IDC_BTN_OK = 1042,
-    IDC_BTN_CANCEL = 1043,
-    IDC_BTN_CHECK_UPDATES = 1044
+    IDC_BTN_CANCEL = 1043
 };
 
 struct DialogState {
@@ -93,11 +102,10 @@ struct DialogState {
     HWND selfHwnd = nullptr;
     AppSettings originalSettings;
     AppSettings workingSettings;
-    NetCachePolicyState originalCscPolicy;
-    NetCachePolicyState workingCscPolicy;
-    std::wstring detectedShares;
-    std::vector<std::wstring> detectedHosts;
-    bool demoMode = false;
+    SettingsDialogContext ctx;
+
+    int activeTab = TAB_APPEARANCE;
+    std::vector<HWND> tabCtrls[3];
 
     HFONT uiFont = nullptr;
     HFONT boldFont = nullptr;
@@ -106,14 +114,14 @@ struct DialogState {
     bool committed = false;
     DialogTheme theme;
 
-    // Live 2s SMB RTT background probe (active only while Settings is open)
+    // Live 2s SMB RTT background probe (CSC mode only, while Settings is open)
     CRITICAL_SECTION rttCs{};
     bool rttCsInit = false;
     HANDLE rttStopEvent = nullptr;
     HANDLE rttWakeEvent = nullptr;
     HANDLE rttThread = nullptr;
     std::wstring rttTargetHost;
-    std::wstring latestRttText = L"Measuring SMB host...";
+    std::wstring latestRttText = L"Measuring...";
 };
 
 int S(int logicalPx, UINT dpi) {
@@ -138,30 +146,12 @@ void SetValueLabelPx(HWND dlg, int id, int val) {
     SetDlgItemTextW(dlg, id, buf);
 }
 
-std::wstring ExpandPathEnvForHost(const std::wstring &raw) {
-    if (raw.empty()) {
-        return L"";
-    }
-    DWORD needed = ExpandEnvironmentStringsW(raw.c_str(), nullptr, 0);
-    if (needed == 0) {
-        return raw;
-    }
-    std::wstring out(needed, L'\0');
-    DWORD written = ExpandEnvironmentStringsW(raw.c_str(), &out[0], needed);
-    if (written == 0) {
-        return raw;
-    }
-    size_t nul = out.find(L'\0');
-    if (nul != std::wstring::npos) {
-        out.resize(nul);
-    }
-    return out;
-}
-
-std::wstring ResolveRttTargetHost(const std::wstring &monitoredPath,
+std::wstring ResolveRttTargetHost(const AppSettings &s,
                                   const std::vector<std::wstring> &detectedHosts) {
-    std::wstring expanded = ExpandPathEnvForHost(monitoredPath);
-    std::wstring host = ExtractUncHost(expanded);
+    if (s.admin.operatingMode == MODE_ENHANCED) {
+        return s.admin.serverHost;
+    }
+    std::wstring host = ExtractUncHost(s.monitoredPath);
     if (!host.empty() && host.find(L'%') == std::wstring::npos) {
         return host;
     }
@@ -173,24 +163,21 @@ std::wstring ResolveRttTargetHost(const std::wstring &monitoredPath,
 
 DWORD WINAPI RttProbeThreadProc(LPVOID param) {
     auto *st = reinterpret_cast<DialogState *>(param);
-    if (!st) {
-        return 0;
-    }
+    if (!st) return 0;
 
     while (WaitForSingleObject(st->rttStopEvent, 0) != WAIT_OBJECT_0) {
         std::wstring host;
         bool demo = false;
         EnterCriticalSection(&st->rttCs);
         host = st->rttTargetHost;
-        demo = st->demoMode;
+        demo = st->ctx.demoMode;
         LeaveCriticalSection(&st->rttCs);
 
         std::wstring text;
         if (demo) {
-            std::wstring sampleHost = host.empty() ? L"fileserver" : host;
-            text = FormatSmbRttStatus(sampleHost, true, 42.0);
+            text = FormatSmbRttStatus(host.empty() ? L"fileserver" : host, true, 42.0);
         } else if (host.empty()) {
-            text = FormatSmbRttStatus(L"", false, 0.0);
+            text = L"No server host configured or detected";
         } else {
             double rttMs = 0.0;
             bool ok = MeasureSmbPort445Rtt(host, 1100, rttMs);
@@ -207,31 +194,146 @@ DWORD WINAPI RttProbeThreadProc(LPVOID param) {
 
         HANDLE waitHandles[2] = {st->rttStopEvent, st->rttWakeEvent};
         DWORD w = WaitForMultipleObjects(2, waitHandles, FALSE, 2000);
-        if (w == WAIT_OBJECT_0) {
-            break;
-        }
+        if (w == WAIT_OBJECT_0) break;
     }
     return 0;
 }
 
-void UpdateCscPolicyStatusLabel(HWND dlg, const DialogState *st, LPCWSTR overrideText = nullptr) {
-    if (overrideText && overrideText[0] != L'\0') {
-        SetDlgItemTextW(dlg, IDC_LBL_CSC_POLICY_STATUS, overrideText);
-        return;
-    }
-    if (st->workingCscPolicy != st->originalCscPolicy) {
-        SetDlgItemTextW(dlg, IDC_LBL_CSC_POLICY_STATUS, L"Pending changes (requires UAC)");
-    } else {
-        SetDlgItemTextW(dlg, IDC_LBL_CSC_POLICY_STATUS, L"Matches Windows policy");
+void RefreshRttTarget(DialogState *st) {
+    if (!st || !st->rttCsInit) return;
+    std::wstring host = ResolveRttTargetHost(st->workingSettings, st->ctx.detectedHosts);
+    EnterCriticalSection(&st->rttCs);
+    bool changed = (host != st->rttTargetHost);
+    st->rttTargetHost = host;
+    LeaveCriticalSection(&st->rttCs);
+    if (changed && st->rttWakeEvent) {
+        SetEvent(st->rttWakeEvent);
     }
 }
 
-void UpdateDependentControlStates(HWND dlg, const AppSettings &s, const NetCachePolicyState &csc) {
-    bool hasDesktop = (s.displayMode != DISPLAY_TRAY);
-    bool hasBg = hasDesktop && (ResolveEffectiveBgStyle(s.bgStyle) != BG_NONE || s.bgStyle == BG_AUTO);
-    if (hasDesktop && s.bgStyle == BG_NONE) {
-        hasBg = false;
+void PopulateFoldersList(HWND dlg, const DialogState *st) {
+    HWND lv = GetDlgItem(dlg, IDC_LV_FOLDERS);
+    if (!lv) return;
+    ListView_DeleteAllItems(lv);
+
+    int idx = 0;
+    if (st->workingSettings.admin.operatingMode == MODE_ENHANCED) {
+        for (const auto &p : st->workingSettings.folderPairs) {
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = idx;
+            item.pszText = const_cast<LPWSTR>(p.label.empty() ? p.remoteShareId.c_str() : p.label.c_str());
+            ListView_InsertItem(lv, &item);
+            ListView_SetItemText(lv, idx, 1, const_cast<LPWSTR>(p.localPath.c_str()));
+            const wchar_t *modeTxt = (p.hydrationPolicy == HYDRATE_ON_DEMAND)
+                                         ? L"On-Demand (Cloud)"
+                                         : L"Keep Local";
+            ListView_SetItemText(lv, idx, 2, const_cast<LPWSTR>(modeTxt));
+            ++idx;
+        }
+        if (idx == 0) {
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = 0;
+            item.pszText = const_cast<LPWSTR>(L"(No folders configured)");
+            ListView_InsertItem(lv, &item);
+            ListView_SetItemText(lv, 0, 1, const_cast<LPWSTR>(L"Click \"Setup / Redirect Wizard...\" to add folders"));
+            ListView_SetItemText(lv, 0, 2, const_cast<LPWSTR>(L"—"));
+        }
+    } else {
+        const auto &paths = st->ctx.monitoredFolderPaths;
+        for (const auto &p : paths) {
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = idx;
+            item.pszText = const_cast<LPWSTR>(L"CSC Share");
+            ListView_InsertItem(lv, &item);
+            ListView_SetItemText(lv, idx, 1, const_cast<LPWSTR>(p.c_str()));
+            ListView_SetItemText(lv, idx, 2, const_cast<LPWSTR>(L"Offline Files"));
+            ++idx;
+        }
+        if (idx == 0) {
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = 0;
+            item.pszText = const_cast<LPWSTR>(L"Auto-detect");
+            ListView_InsertItem(lv, &item);
+            ListView_SetItemText(lv, 0, 1, const_cast<LPWSTR>(st->ctx.detectedSharesText.c_str()));
+            ListView_SetItemText(lv, 0, 2, const_cast<LPWSTR>(L"Offline Files"));
+        }
     }
+}
+
+void PopulatePinnedList(HWND dlg, const DialogState *st) {
+    HWND lv = GetDlgItem(dlg, IDC_LV_PINNED);
+    if (!lv) return;
+    ListView_DeleteAllItems(lv);
+
+    std::vector<std::wstring> dedup = core::DeduplicatePinnedPaths(st->ctx.pinnedLocations);
+    for (int i = 0; i < static_cast<int>(dedup.size()); ++i) {
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = i;
+        item.pszText = const_cast<LPWSTR>(dedup[i].c_str());
+        ListView_InsertItem(lv, &item);
+    }
+    EnableWindow(GetDlgItem(dlg, IDC_BTN_UNPIN), !dedup.empty());
+}
+
+void PopulateNetworkTabText(HWND dlg, const DialogState *st) {
+    std::wstring modeStr = std::wstring(L"Active Mode: ") +
+                           OperatingModeLabel(st->workingSettings.admin.operatingMode);
+    SetDlgItemTextW(dlg, IDC_LBL_MODE_SUMMARY, modeStr.c_str());
+
+    const auto &tp = st->ctx.activeTunnelProfile;
+    wchar_t tbuf[256]{};
+    _snwprintf_s(tbuf, ARRAYSIZE(tbuf), _TRUNCATE,
+                 L"Tunnel Profile: %hs  |  Chunk: %u KB  |  Streams: %u  |  LZ4: %ls",
+                 tp.profileLabel.c_str(),
+                 tp.chunkSizeBytes / 1024u,
+                 tp.maxConcurrentStreams,
+                 tp.enableCompression ? L"On" : L"Off");
+    SetDlgItemTextW(dlg, IDC_LBL_TUNNEL_SUMMARY, tbuf);
+
+    std::wstring tb = L"TurnBuckle Status: " + FormatTurnBuckleSummary(st->ctx.turnBuckle);
+    SetDlgItemTextW(dlg, IDC_LBL_TB_STATUS, tb.c_str());
+}
+
+void ShowTab(HWND dlg, DialogState *st, int tabIdx) {
+    st->activeTab = tabIdx;
+    for (int t = 0; t < 3; ++t) {
+        int cmd = (t == tabIdx) ? SW_SHOW : SW_HIDE;
+        for (HWND h : st->tabCtrls[t]) {
+            if (h && IsWindow(h)) {
+                ShowWindow(h, cmd);
+            }
+        }
+    }
+    // Bold active tab button for clarity
+    const int tabIds[3] = {IDC_TAB_APPEARANCE, IDC_TAB_SYNC, IDC_TAB_NETWORK};
+    for (int t = 0; t < 3; ++t) {
+        HWND b = GetDlgItem(dlg, tabIds[t]);
+        if (b) {
+            SendMessageW(b, WM_SETFONT,
+                         reinterpret_cast<WPARAM>(t == tabIdx ? st->boldFont : st->uiFont), TRUE);
+            EnableWindow(b, t != tabIdx);
+        }
+    }
+    if (tabIdx == TAB_SYNC_FOLDERS) {
+        bool enhanced = (st->workingSettings.admin.operatingMode == MODE_ENHANCED);
+        ShowWindow(GetDlgItem(dlg, IDC_ED_MONITOR_PATH), enhanced ? SW_HIDE : SW_SHOW);
+        ShowWindow(GetDlgItem(dlg, IDC_LBL_MONITOR_PATH), enhanced ? SW_HIDE : SW_SHOW);
+        ShowWindow(GetDlgItem(dlg, IDC_CHK_SYNC_CENTER_MANUAL), enhanced ? SW_HIDE : SW_SHOW);
+        ShowWindow(GetDlgItem(dlg, IDC_BTN_SETUP_WIZARD), enhanced ? SW_SHOW : SW_HIDE);
+        ShowWindow(GetDlgItem(dlg, IDC_LV_PINNED), enhanced ? SW_SHOW : SW_HIDE);
+        ShowWindow(GetDlgItem(dlg, IDC_LBL_PINNED_HDR), enhanced ? SW_SHOW : SW_HIDE);
+        ShowWindow(GetDlgItem(dlg, IDC_BTN_UNPIN), enhanced ? SW_SHOW : SW_HIDE);
+    }
+}
+
+void UpdateDependentControlStates(HWND dlg, const AppSettings &s) {
+    bool hasDesktop = (s.displayMode != DISPLAY_TRAY);
+    bool hasBg = hasDesktop && (s.bgStyle != BG_NONE);
 
     EnableWindow(GetDlgItem(dlg, IDC_CB_BG_STYLE), hasDesktop);
     EnableWindow(GetDlgItem(dlg, IDC_SL_OPACITY), hasBg);
@@ -246,244 +348,100 @@ void UpdateDependentControlStates(HWND dlg, const AppSettings &s, const NetCache
     EnableWindow(GetDlgItem(dlg, IDC_CHK_SHOW_ETA), hasDesktop && s.showLabel);
     EnableWindow(GetDlgItem(dlg, IDC_CHK_LOCK_POS), hasDesktop);
     EnableWindow(GetDlgItem(dlg, IDC_BTN_RESET_POS), hasDesktop);
-
     EnableWindow(GetDlgItem(dlg, IDC_ED_DEBOUNCE_SEC), s.instantUploadOnEdit);
     EnableWindow(GetDlgItem(dlg, IDC_UD_DEBOUNCE_SEC), s.instantUploadOnEdit);
-
-    bool customLat = (csc.slowLinkMode == SLOWLINK_CUSTOM);
-    EnableWindow(GetDlgItem(dlg, IDC_ED_CSC_LATENCY), customLat);
-    EnableWindow(GetDlgItem(dlg, IDC_UD_CSC_LATENCY), customLat);
-
-    bool customBgSync = (csc.bgSyncMode == BGSYNC_CUSTOM);
-    EnableWindow(GetDlgItem(dlg, IDC_ED_CSC_BGMIN), customBgSync);
-    EnableWindow(GetDlgItem(dlg, IDC_UD_CSC_BGMIN), customBgSync);
 }
 
-void PopulateCscPolicyControls(HWND dlg, DialogState *st) {
-    const NetCachePolicyState &p = st->workingCscPolicy;
-    SendDlgItemMessageW(dlg, IDC_CB_CSC_SLOWLINK, CB_SETCURSEL, p.slowLinkMode, 0);
-    SendDlgItemMessageW(dlg, IDC_UD_CSC_LATENCY, UDM_SETPOS32, 0, p.slowLinkLatencyMs);
-    SendDlgItemMessageW(dlg, IDC_CB_CSC_BGSYNC, CB_SETCURSEL, p.bgSyncMode, 0);
-    SendDlgItemMessageW(dlg, IDC_UD_CSC_BGMIN, UDM_SETPOS32, 0, p.bgSyncIntervalMin);
-    SendDlgItemMessageW(dlg, IDC_CHK_CSC_METERED, BM_SETCHECK,
-                        p.allowMeteredSync ? BST_CHECKED : BST_UNCHECKED, 0);
-    UpdateCscPolicyStatusLabel(dlg, st);
-}
-
-void PopulateControlsFromSettings(HWND dlg, DialogState *st) {
-    st->initialized = false;
+void PopulateControls(HWND dlg, const DialogState *st) {
     const AppSettings &s = st->workingSettings;
-
     SendDlgItemMessageW(dlg, IDC_CB_DISPLAY_MODE, CB_SETCURSEL, s.displayMode, 0);
     SendDlgItemMessageW(dlg, IDC_CB_BG_STYLE, CB_SETCURSEL, s.bgStyle, 0);
     SendDlgItemMessageW(dlg, IDC_SL_OPACITY, TBM_SETPOS, TRUE, s.bgOpacity);
     SetValueLabelPercent(dlg, IDC_LBL_OPACITY_VAL, s.bgOpacity);
-
     SendDlgItemMessageW(dlg, IDC_SL_RADIUS, TBM_SETPOS, TRUE, s.cornerRadius);
     SetValueLabelPx(dlg, IDC_LBL_RADIUS_VAL, s.cornerRadius);
-
     SendDlgItemMessageW(dlg, IDC_SL_SCALE, TBM_SETPOS, TRUE, s.scalePercent);
     SetValueLabelPercent(dlg, IDC_LBL_SCALE_VAL, s.scalePercent);
-
     SendDlgItemMessageW(dlg, IDC_SL_THICKNESS, TBM_SETPOS, TRUE, s.arcThickness);
     SetValueLabelPx(dlg, IDC_LBL_THICKNESS_VAL, s.arcThickness);
-
     SendDlgItemMessageW(dlg, IDC_CB_TEXT_COLOR, CB_SETCURSEL, s.textColorMode, 0);
-
-    SendDlgItemMessageW(dlg, IDC_CHK_SHOW_LABEL, BM_SETCHECK,
-                        s.showLabel ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(dlg, IDC_CHK_SHOW_COUNT, BM_SETCHECK,
-                        s.showCount ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(dlg, IDC_CHK_TEXT_SHADOW, BM_SETCHECK,
-                        s.textShadow ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(dlg, IDC_CHK_SHOW_SPEED, BM_SETCHECK,
-                        s.showTransferSpeed ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(dlg, IDC_CHK_SHOW_ETA, BM_SETCHECK,
-                        s.showTransferEta ? BST_CHECKED : BST_UNCHECKED, 0);
+    CheckDlgButton(dlg, IDC_CHK_TEXT_SHADOW, s.textShadow ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHK_SHOW_LABEL, s.showLabel ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHK_SHOW_COUNT, s.showCount ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHK_SHOW_SPEED, s.showTransferSpeed ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHK_SHOW_ETA, s.showTransferEta ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHK_LOCK_POS, s.lockPosition ? BST_CHECKED : BST_UNCHECKED);
 
     SetDlgItemTextW(dlg, IDC_ED_MONITOR_PATH, s.monitoredPath.c_str());
-    SetDlgItemTextW(dlg, IDC_LBL_DETECTED_SHARES, st->detectedShares.c_str());
-
     SendDlgItemMessageW(dlg, IDC_UD_POLL_SEC, UDM_SETPOS32, 0, s.pollSeconds);
     SendDlgItemMessageW(dlg, IDC_CB_CONFLICT, CB_SETCURSEL, s.conflictPolicy, 0);
-    SendDlgItemMessageW(dlg, IDC_CHK_SYNC_STARTUP, BM_SETCHECK,
-                        s.syncOnStartup ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(dlg, IDC_CHK_SYNC_RECONNECT, BM_SETCHECK,
-                        s.syncOnReconnect ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(dlg, IDC_CHK_INSTANT_UPLOAD, BM_SETCHECK,
-                        s.instantUploadOnEdit ? BST_CHECKED : BST_UNCHECKED, 0);
+    CheckDlgButton(dlg, IDC_CHK_SYNC_STARTUP, s.syncOnStartup ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHK_SYNC_RECONNECT, s.syncOnReconnect ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHK_INSTANT_UPLOAD, s.instantUploadOnEdit ? BST_CHECKED : BST_UNCHECKED);
     SendDlgItemMessageW(dlg, IDC_UD_DEBOUNCE_SEC, UDM_SETPOS32, 0, s.uploadDebounceSeconds);
-    SendDlgItemMessageW(dlg, IDC_CHK_SYNC_CENTER_MANUAL, BM_SETCHECK,
-                        s.useSyncCenterForManualSync ? BST_CHECKED : BST_UNCHECKED, 0);
+    CheckDlgButton(dlg, IDC_CHK_SYNC_CENTER_MANUAL, s.useSyncCenterForManualSync ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHK_USER_STARTUP, IsUserStartupEnabled() ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHK_NOTIFICATIONS, s.showNotifications ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHK_SHUTDOWN_GUARD, s.shutdownGuard ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHK_TB_USER_ENABLED, s.turnBuckleUserEnabled ? BST_CHECKED : BST_UNCHECKED);
 
-    SendDlgItemMessageW(dlg, IDC_CHK_SHUTDOWN_GUARD, BM_SETCHECK,
-                        s.shutdownGuard ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(dlg, IDC_CHK_LOCK_POS, BM_SETCHECK,
-                        s.lockPosition ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(dlg, IDC_CHK_NOTIFICATIONS, BM_SETCHECK,
-                        s.showNotifications ? BST_CHECKED : BST_UNCHECKED, 0);
-
-    PopulateCscPolicyControls(dlg, st);
-    UpdateDependentControlStates(dlg, s, st->workingCscPolicy);
-    st->initialized = true;
+    PopulateFoldersList(dlg, st);
+    PopulatePinnedList(dlg, st);
+    PopulateNetworkTabText(dlg, st);
+    UpdateDependentControlStates(dlg, s);
 }
 
-int ReadSpinIntSafe(HWND dlg, int udId, int edId, int currentVal) {
-    BOOL err = FALSE;
-    int val = static_cast<int>(
-        SendDlgItemMessageW(dlg, udId, UDM_GETPOS32, 0, reinterpret_cast<LPARAM>(&err)));
-    if (!err) {
-        return val;
-    }
-    int raw = GetDlgItemInt(dlg, edId, &err, FALSE);
-    return err ? raw : currentVal;
-}
-
-void ReadControlsIntoWorking(HWND dlg, DialogState *st) {
-    AppSettings &s = st->workingSettings;
-
-    int sel = static_cast<int>(SendDlgItemMessageW(dlg, IDC_CB_DISPLAY_MODE, CB_GETCURSEL, 0, 0));
-    if (sel >= 0) s.displayMode = sel;
-
-    sel = static_cast<int>(SendDlgItemMessageW(dlg, IDC_CB_BG_STYLE, CB_GETCURSEL, 0, 0));
-    if (sel >= 0) s.bgStyle = sel;
-
+void ReadControls(HWND dlg, AppSettings &s) {
+    int dm = static_cast<int>(SendDlgItemMessageW(dlg, IDC_CB_DISPLAY_MODE, CB_GETCURSEL, 0, 0));
+    if (dm >= 0) s.displayMode = dm;
+    int bg = static_cast<int>(SendDlgItemMessageW(dlg, IDC_CB_BG_STYLE, CB_GETCURSEL, 0, 0));
+    if (bg >= 0) s.bgStyle = bg;
     s.bgOpacity = static_cast<int>(SendDlgItemMessageW(dlg, IDC_SL_OPACITY, TBM_GETPOS, 0, 0));
     s.cornerRadius = static_cast<int>(SendDlgItemMessageW(dlg, IDC_SL_RADIUS, TBM_GETPOS, 0, 0));
     s.scalePercent = static_cast<int>(SendDlgItemMessageW(dlg, IDC_SL_SCALE, TBM_GETPOS, 0, 0));
     s.arcThickness = static_cast<int>(SendDlgItemMessageW(dlg, IDC_SL_THICKNESS, TBM_GETPOS, 0, 0));
-
-    sel = static_cast<int>(SendDlgItemMessageW(dlg, IDC_CB_TEXT_COLOR, CB_GETCURSEL, 0, 0));
-    if (sel >= 0) s.textColorMode = sel;
-
+    int tc = static_cast<int>(SendDlgItemMessageW(dlg, IDC_CB_TEXT_COLOR, CB_GETCURSEL, 0, 0));
+    if (tc >= 0) s.textColorMode = tc;
+    s.textShadow = (IsDlgButtonChecked(dlg, IDC_CHK_TEXT_SHADOW) == BST_CHECKED);
     s.showLabel = (IsDlgButtonChecked(dlg, IDC_CHK_SHOW_LABEL) == BST_CHECKED);
     s.showCount = (IsDlgButtonChecked(dlg, IDC_CHK_SHOW_COUNT) == BST_CHECKED);
-    s.textShadow = (IsDlgButtonChecked(dlg, IDC_CHK_TEXT_SHADOW) == BST_CHECKED);
     s.showTransferSpeed = (IsDlgButtonChecked(dlg, IDC_CHK_SHOW_SPEED) == BST_CHECKED);
     s.showTransferEta = (IsDlgButtonChecked(dlg, IDC_CHK_SHOW_ETA) == BST_CHECKED);
+    s.lockPosition = (IsDlgButtonChecked(dlg, IDC_CHK_LOCK_POS) == BST_CHECKED);
 
-    wchar_t pathBuf[512]{};
+    wchar_t pathBuf[1024]{};
     GetDlgItemTextW(dlg, IDC_ED_MONITOR_PATH, pathBuf, ARRAYSIZE(pathBuf));
     s.monitoredPath = pathBuf;
-
-    s.pollSeconds = ReadSpinIntSafe(dlg, IDC_UD_POLL_SEC, IDC_ED_POLL_SEC, s.pollSeconds);
-    sel = static_cast<int>(SendDlgItemMessageW(dlg, IDC_CB_CONFLICT, CB_GETCURSEL, 0, 0));
-    if (sel >= 0) s.conflictPolicy = sel;
-
+    s.pollSeconds = static_cast<int>(SendDlgItemMessageW(dlg, IDC_UD_POLL_SEC, UDM_GETPOS32, 0, 0));
+    int cf = static_cast<int>(SendDlgItemMessageW(dlg, IDC_CB_CONFLICT, CB_GETCURSEL, 0, 0));
+    if (cf >= 0) s.conflictPolicy = cf;
     s.syncOnStartup = (IsDlgButtonChecked(dlg, IDC_CHK_SYNC_STARTUP) == BST_CHECKED);
     s.syncOnReconnect = (IsDlgButtonChecked(dlg, IDC_CHK_SYNC_RECONNECT) == BST_CHECKED);
     s.instantUploadOnEdit = (IsDlgButtonChecked(dlg, IDC_CHK_INSTANT_UPLOAD) == BST_CHECKED);
-    s.uploadDebounceSeconds =
-        ReadSpinIntSafe(dlg, IDC_UD_DEBOUNCE_SEC, IDC_ED_DEBOUNCE_SEC, s.uploadDebounceSeconds);
-    s.useSyncCenterForManualSync =
-        (IsDlgButtonChecked(dlg, IDC_CHK_SYNC_CENTER_MANUAL) == BST_CHECKED);
-
-    s.shutdownGuard = (IsDlgButtonChecked(dlg, IDC_CHK_SHUTDOWN_GUARD) == BST_CHECKED);
-    s.lockPosition = (IsDlgButtonChecked(dlg, IDC_CHK_LOCK_POS) == BST_CHECKED);
+    s.uploadDebounceSeconds = static_cast<int>(SendDlgItemMessageW(dlg, IDC_UD_DEBOUNCE_SEC, UDM_GETPOS32, 0, 0));
+    s.useSyncCenterForManualSync = (IsDlgButtonChecked(dlg, IDC_CHK_SYNC_CENTER_MANUAL) == BST_CHECKED);
+    s.userStartupEnabled = (IsDlgButtonChecked(dlg, IDC_CHK_USER_STARTUP) == BST_CHECKED);
     s.showNotifications = (IsDlgButtonChecked(dlg, IDC_CHK_NOTIFICATIONS) == BST_CHECKED);
+    s.shutdownGuard = (IsDlgButtonChecked(dlg, IDC_CHK_SHUTDOWN_GUARD) == BST_CHECKED);
+    s.turnBuckleUserEnabled = (IsDlgButtonChecked(dlg, IDC_CHK_TB_USER_ENABLED) == BST_CHECKED);
     s.Clamp();
-
-    // Windows CSC / VPN Machine Policy controls
-    NetCachePolicyState &p = st->workingCscPolicy;
-    sel = static_cast<int>(SendDlgItemMessageW(dlg, IDC_CB_CSC_SLOWLINK, CB_GETCURSEL, 0, 0));
-    if (sel >= 0) p.slowLinkMode = sel;
-    p.slowLinkLatencyMs =
-        ReadSpinIntSafe(dlg, IDC_UD_CSC_LATENCY, IDC_ED_CSC_LATENCY, p.slowLinkLatencyMs);
-
-    sel = static_cast<int>(SendDlgItemMessageW(dlg, IDC_CB_CSC_BGSYNC, CB_GETCURSEL, 0, 0));
-    if (sel >= 0) p.bgSyncMode = sel;
-    p.bgSyncIntervalMin =
-        ReadSpinIntSafe(dlg, IDC_UD_CSC_BGMIN, IDC_ED_CSC_BGMIN, p.bgSyncIntervalMin);
-
-    p.allowMeteredSync = (IsDlgButtonChecked(dlg, IDC_CHK_CSC_METERED) == BST_CHECKED);
-    p.Clamp();
-
-    SetValueLabelPercent(dlg, IDC_LBL_OPACITY_VAL, s.bgOpacity);
-    SetValueLabelPx(dlg, IDC_LBL_RADIUS_VAL, s.cornerRadius);
-    SetValueLabelPercent(dlg, IDC_LBL_SCALE_VAL, s.scalePercent);
-    SetValueLabelPx(dlg, IDC_LBL_THICKNESS_VAL, s.arcThickness);
-
-    UpdateDependentControlStates(dlg, s, p);
-    UpdateCscPolicyStatusLabel(dlg, st);
 }
 
 void SendPreview(DialogState *st, bool persist) {
-    if (!st->ownerWidget || !IsWindow(st->ownerWidget)) {
-        return;
-    }
+    if (!st->ownerWidget || !IsWindow(st->ownerWidget)) return;
     auto *copy = new AppSettings(st->workingSettings);
-    SendMessageW(st->ownerWidget, WM_APP_SETTINGS_PREVIEW, persist ? 1 : 0,
+    PostMessageW(st->ownerWidget, WM_APP_SETTINGS_PREVIEW, persist ? 1 : 0,
                  reinterpret_cast<LPARAM>(copy));
-    if (persist) {
-        st->originalSettings = st->workingSettings;
-    }
-}
-
-void RefreshRttTarget(DialogState *st) {
-    if (!st || !st->rttCsInit) return;
-    std::wstring nextHost = ResolveRttTargetHost(st->workingSettings.monitoredPath, st->detectedHosts);
-    bool changed = false;
-    EnterCriticalSection(&st->rttCs);
-    if (!EqualsInsensitive(nextHost, st->rttTargetHost)) {
-        st->rttTargetHost = nextHost;
-        changed = true;
-    }
-    LeaveCriticalSection(&st->rttCs);
-    if (changed && st->rttWakeEvent) {
-        SetEvent(st->rttWakeEvent);
-    }
-}
-
-bool ApplyPendingCscPolicyFromUi(HWND dlg, DialogState *st) {
-    if (st->demoMode) {
-        st->originalCscPolicy = st->workingCscPolicy;
-        UpdateCscPolicyStatusLabel(dlg, st, L"Simulated policy updated (Demo)");
-        return true;
-    }
-
-    HWND btnApplyCsc = GetDlgItem(dlg, IDC_BTN_APPLY_CSC_POLICY);
-    HWND btnOk = GetDlgItem(dlg, IDC_BTN_OK);
-    HWND btnApply = GetDlgItem(dlg, IDC_BTN_APPLY);
-    EnableWindow(btnApplyCsc, FALSE);
-    EnableWindow(btnOk, FALSE);
-    EnableWindow(btnApply, FALSE);
-    SetDlgItemTextW(dlg, IDC_LBL_CSC_POLICY_STATUS, L"Applying Windows CSC policy...");
-
-    DWORD err = ERROR_SUCCESS;
-    bool ok = ApplyNetCachePolicyElevated(dlg, st->workingCscPolicy, err);
-
-    EnableWindow(btnApplyCsc, TRUE);
-    EnableWindow(btnOk, TRUE);
-    EnableWindow(btnApply, TRUE);
-
-    if (ok) {
-        st->originalCscPolicy = ReadNetCachePolicy();
-        st->workingCscPolicy = st->originalCscPolicy;
-        PopulateCscPolicyControls(dlg, st);
-        UpdateDependentControlStates(dlg, st->workingSettings, st->workingCscPolicy);
-        UpdateCscPolicyStatusLabel(dlg, st, L"Applied (reconnect share if active)");
-        return true;
-    }
-
-    if (err == ERROR_CANCELLED) {
-        UpdateCscPolicyStatusLabel(dlg, st, L"UAC cancelled — policy not applied");
-    } else {
-        wchar_t msg[96]{};
-        _snwprintf_s(msg, ARRAYSIZE(msg), _TRUNCATE, L"Policy error %lu", err);
-        UpdateCscPolicyStatusLabel(dlg, st, msg);
-    }
-    return false;
 }
 
 void CreateFonts(DialogState *st) {
     if (st->uiFont) DeleteObject(st->uiFont);
     if (st->boldFont) DeleteObject(st->boldFont);
-
-    int lfHeight = -MulDiv(9, static_cast<int>(st->dpi), 72);
-    st->uiFont = CreateFontW(lfHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+    int lfH = -MulDiv(9, static_cast<int>(st->dpi), 72);
+    st->uiFont = CreateFontW(lfH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    st->boldFont = CreateFontW(lfHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+    st->boldFont = CreateFontW(lfH, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 }
@@ -491,267 +449,269 @@ void CreateFonts(DialogState *st) {
 void BuildControls(HWND dlg, DialogState *st) {
     const UINT d = st->dpi;
     HINSTANCE inst = GetModuleHandleW(nullptr);
+    int curTab = -1;
 
+    auto track = [&](HWND h) -> HWND {
+        if (curTab >= 0 && curTab < 3) st->tabCtrls[curTab].push_back(h);
+        return h;
+    };
     auto addGroup = [&](LPCWSTR text, int x, int y, int w, int h) {
-        HWND hWnd = CreateWindowExW(0, L"BUTTON", text,
-                                    WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                                    S(x, d), S(y, d), S(w, d), S(h, d), dlg, nullptr, inst, nullptr);
-        ApplyFont(hWnd, st->boldFont);
-        return hWnd;
+        HWND hw = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+                                  S(x, d), S(y, d), S(w, d), S(h, d), dlg, nullptr, inst, nullptr);
+        ApplyFont(hw, st->boldFont);
+        return track(hw);
     };
     auto addLabel = [&](LPCWSTR text, int x, int y, int w, int h, int id = 0, DWORD extra = 0) {
-        HWND hWnd = CreateWindowExW(0, L"STATIC", text,
-                                    WS_CHILD | WS_VISIBLE | SS_LEFT | extra,
-                                    S(x, d), S(y, d), S(w, d), S(h, d), dlg,
-                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
-        ApplyFont(hWnd, st->uiFont);
-        return hWnd;
+        HWND hw = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT | extra,
+                                  S(x, d), S(y, d), S(w, d), S(h, d), dlg,
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
+        ApplyFont(hw, st->uiFont);
+        return track(hw);
     };
     auto addCheck = [&](LPCWSTR text, int id, int x, int y, int w, int h) {
-        HWND hWnd = CreateWindowExW(0, L"BUTTON", text,
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                    S(x, d), S(y, d), S(w, d), S(h, d), dlg,
-                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
-        ApplyFont(hWnd, st->uiFont);
-        return hWnd;
+        HWND hw = CreateWindowExW(0, L"BUTTON", text,
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                  S(x, d), S(y, d), S(w, d), S(h, d), dlg,
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
+        ApplyFont(hw, st->uiFont);
+        return track(hw);
     };
     auto addCombo = [&](int id, int x, int y, int w, int h) {
-        HWND hWnd = CreateWindowExW(0, L"COMBOBOX", nullptr,
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                                    S(x, d), S(y, d), S(w, d), S(h, d), dlg,
-                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
-        ApplyFont(hWnd, st->uiFont);
-        return hWnd;
+        HWND hw = CreateWindowExW(0, L"COMBOBOX", nullptr,
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                  S(x, d), S(y, d), S(w, d), S(h, d), dlg,
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
+        ApplyFont(hw, st->uiFont);
+        return track(hw);
     };
     auto addSlider = [&](int id, int x, int y, int w, int h, int minV, int maxV, int freq) {
-        HWND hWnd = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS | TBS_HORZ,
-                                    S(x, d), S(y, d), S(w, d), S(h, d), dlg,
-                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
-        SendMessageW(hWnd, TBM_SETRANGE, TRUE, MAKELPARAM(minV, maxV));
-        SendMessageW(hWnd, TBM_SETTICFREQ, freq, 0);
-        return hWnd;
+        HWND hw = CreateWindowExW(0, TRACKBAR_CLASSW, nullptr,
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | TBS_AUTOTICKS | TBS_HORZ,
+                                  S(x, d), S(y, d), S(w, d), S(h, d), dlg,
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
+        SendMessageW(hw, TBM_SETRANGE, TRUE, MAKELPARAM(minV, maxV));
+        SendMessageW(hw, TBM_SETTICFREQ, freq, 0);
+        return track(hw);
     };
-    auto addSpinNumber = [&](int edId, int udId, LPCWSTR defText,
-                             int x, int y, int w, int h, int minV, int maxV) {
+    auto addSpinNumber = [&](int edId, int udId, LPCWSTR defText, int x, int y, int w, int h, int minV, int maxV) {
         HWND ed = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", defText,
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_RIGHT,
                                   S(x, d), S(y, d), S(w, d), S(h, d), dlg,
-                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(edId)),
-                                  inst, nullptr);
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(edId)), inst, nullptr);
         ApplyFont(ed, st->uiFont);
         HWND ud = CreateWindowExW(0, UPDOWN_CLASSW, nullptr,
                                   WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT |
                                       UDS_ARROWKEYS | UDS_NOTHOUSANDS,
                                   0, 0, 0, 0, dlg,
-                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(udId)),
-                                  inst, nullptr);
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(udId)), inst, nullptr);
         SendMessageW(ud, UDM_SETBUDDY, reinterpret_cast<WPARAM>(ed), 0);
         SendMessageW(ud, UDM_SETRANGE32, minV, maxV);
-        return ed;
+        track(ed);
+        return track(ud);
     };
     auto addButton = [&](LPCWSTR text, int id, int x, int y, int w, int h, DWORD style = 0) {
-        HWND hWnd = CreateWindowExW(0, L"BUTTON", text,
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | style,
-                                    S(x, d), S(y, d), S(w, d), S(h, d), dlg,
-                                    reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
-        ApplyFont(hWnd, st->uiFont);
-        return hWnd;
+        HWND hw = CreateWindowExW(0, L"BUTTON", text,
+                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON | style,
+                                  S(x, d), S(y, d), S(w, d), S(h, d), dlg,
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), inst, nullptr);
+        ApplyFont(hw, st->uiFont);
+        return track(hw);
     };
 
-    // ==================== LEFT COLUMN (x=14, w=402) ====================
-    // Group 1: Visual Style & Display (y=10, h=278)
-    addGroup(L"Display && Visual Style (Live Preview)", 14, 10, 402, 278);
+    // Header tab bar
+    curTab = -1;
+    addButton(L"Appearance", IDC_TAB_APPEARANCE, 14, 12, 130, 30);
+    addButton(L"Sync && Folders", IDC_TAB_SYNC, 150, 12, 140, 30);
+    addButton(L"Network && Integrations", IDC_TAB_NETWORK, 296, 12, 175, 30);
 
-    addLabel(L"Display Mode:", 28, 36, 100, 20);
-    HWND cbDisp = addCombo(IDC_CB_DISPLAY_MODE, 132, 32, 270, 120);
+    // ==================== TAB 0: APPEARANCE ====================
+    curTab = TAB_APPEARANCE;
+    addGroup(L"Desktop Widget && System Tray (Live Preview)", 14, 52, 692, 296);
+
+    addLabel(L"Display Mode:", 32, 82, 120, 20);
+    HWND cbDisp = addCombo(IDC_CB_DISPLAY_MODE, 158, 78, 300, 120);
     SendMessageW(cbDisp, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Both Desktop Widget & System Tray"));
     SendMessageW(cbDisp, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Desktop Widget Only"));
     SendMessageW(cbDisp, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"System Tray Icon Only"));
 
-    addLabel(L"Background:", 28, 66, 100, 20);
-    HWND cbBg = addCombo(IDC_CB_BG_STYLE, 132, 62, 270, 120);
+    addLabel(L"Background:", 32, 114, 120, 20);
+    HWND cbBg = addCombo(IDC_CB_BG_STYLE, 158, 110, 300, 120);
     SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Follow System Theme (Auto)"));
     SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"None (Transparent Icon Only)"));
     SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Dark Translucent Rounded Card"));
     SendMessageW(cbBg, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Light Translucent Rounded Card"));
 
-    addLabel(L"Bg Opacity:", 28, 97, 100, 20);
-    addSlider(IDC_SL_OPACITY, 128, 92, 216, 26, 0, 100, 10);
-    addLabel(L"62%", 348, 97, 54, 20, IDC_LBL_OPACITY_VAL, SS_RIGHT);
+    addLabel(L"Bg Opacity:", 32, 148, 120, 20);
+    addSlider(IDC_SL_OPACITY, 154, 143, 250, 26, 0, 100, 10);
+    addLabel(L"62%", 410, 148, 52, 20, IDC_LBL_OPACITY_VAL, SS_RIGHT);
 
-    addLabel(L"Corner Radius:", 28, 126, 100, 20);
-    addSlider(IDC_SL_RADIUS, 128, 121, 216, 26, 0, 32, 4);
-    addLabel(L"16 px", 348, 126, 54, 20, IDC_LBL_RADIUS_VAL, SS_RIGHT);
+    addLabel(L"Corner Radius:", 32, 178, 120, 20);
+    addSlider(IDC_SL_RADIUS, 154, 173, 250, 26, 0, 32, 4);
+    addLabel(L"16 px", 410, 178, 52, 20, IDC_LBL_RADIUS_VAL, SS_RIGHT);
 
-    addLabel(L"Widget Size:", 28, 155, 100, 20);
-    addSlider(IDC_SL_SCALE, 128, 150, 216, 26, 50, 250, 25);
-    addLabel(L"100%", 348, 155, 54, 20, IDC_LBL_SCALE_VAL, SS_RIGHT);
+    addLabel(L"Widget Size:", 32, 208, 120, 20);
+    addSlider(IDC_SL_SCALE, 154, 203, 250, 26, 50, 250, 25);
+    addLabel(L"100%", 410, 208, 52, 20, IDC_LBL_SCALE_VAL, SS_RIGHT);
 
-    addLabel(L"Arc Thickness:", 28, 184, 100, 20);
-    addSlider(IDC_SL_THICKNESS, 128, 179, 216, 26, 6, 18, 2);
-    addLabel(L"10 px", 348, 184, 54, 20, IDC_LBL_THICKNESS_VAL, SS_RIGHT);
+    addLabel(L"Arc Thickness:", 32, 238, 120, 20);
+    addSlider(IDC_SL_THICKNESS, 154, 233, 250, 26, 6, 18, 2);
+    addLabel(L"10 px", 410, 238, 52, 20, IDC_LBL_THICKNESS_VAL, SS_RIGHT);
 
-    addLabel(L"Label Color:", 28, 214, 100, 20);
-    HWND cbTxt = addCombo(IDC_CB_TEXT_COLOR, 132, 210, 134, 110);
+    addLabel(L"Label Color:", 32, 270, 120, 20);
+    HWND cbTxt = addCombo(IDC_CB_TEXT_COLOR, 158, 266, 150, 110);
     SendMessageW(cbTxt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Auto"));
     SendMessageW(cbTxt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"White"));
     SendMessageW(cbTxt, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Black"));
-    addCheck(L"Text shadow", IDC_CHK_TEXT_SHADOW, 278, 213, 124, 22);
+    addCheck(L"Text shadow", IDC_CHK_TEXT_SHADOW, 324, 269, 130, 22);
 
-    addCheck(L"Show status label", IDC_CHK_SHOW_LABEL, 28, 238, 165, 22);
-    addCheck(L"Show pending file count", IDC_CHK_SHOW_COUNT, 202, 238, 200, 22);
-    addCheck(L"Show transfer speed (MB/s)", IDC_CHK_SHOW_SPEED, 28, 262, 170, 22);
-    addCheck(L"Show transfer ETA", IDC_CHK_SHOW_ETA, 202, 262, 200, 22);
+    addCheck(L"Show status label", IDC_CHK_SHOW_LABEL, 488, 82, 198, 22);
+    addCheck(L"Show pending file count", IDC_CHK_SHOW_COUNT, 488, 108, 198, 22);
+    addCheck(L"Show transfer speed (MB/s)", IDC_CHK_SHOW_SPEED, 488, 134, 198, 22);
+    addCheck(L"Show transfer ETA", IDC_CHK_SHOW_ETA, 488, 160, 198, 22);
 
-    // Group 2: Position, Notifications & Shutdown Guard (y=296, h=136)
-    addGroup(L"Position, Alerts && Shutdown Guard", 14, 296, 402, 136);
-    addCheck(L"Lock widget position (prevent dragging)", IDC_CHK_LOCK_POS,
-             28, 318, 264, 22);
-    addButton(L"Reset Position", IDC_BTN_RESET_POS, 298, 315, 104, 26);
-    addCheck(L"Show tray alerts for catch-up, uploads, and conflicts", IDC_CHK_NOTIFICATIONS,
-             28, 348, 374, 22);
-    addCheck(L"Block shutdown while local offline edits await upload", IDC_CHK_SHUTDOWN_GUARD,
-             28, 374, 374, 22);
-    addLabel(L"(Uploads pending files && automatically proceeds when finished)",
-             46, 398, 356, 20, IDC_LBL_SHUTDOWN_HINT);
+    addGroup(L"Widget Position", 14, 358, 692, 66);
+    addCheck(L"Lock widget position (prevent dragging)", IDC_CHK_LOCK_POS, 32, 384, 320, 22);
+    addButton(L"Reset Position", IDC_BTN_RESET_POS, 566, 380, 120, 26);
 
-    // ==================== RIGHT COLUMN (x=428, w=404) ====================
-    // Group 3: Offline Files Monitoring & Auto-Sync (y=10, h=222)
-    addGroup(L"Offline Files Monitoring && Auto-Sync", 428, 10, 404, 222);
+    // ==================== TAB 1: SYNC & FOLDERS ====================
+    curTab = TAB_SYNC_FOLDERS;
+    addGroup(L"Synced / Monitored Folders", 14, 52, 692, 178);
+    HWND lvF = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr,
+                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                               S(28, d), S(74, d), S(664, d), S(116, d), dlg,
+                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LV_FOLDERS)), inst, nullptr);
+    ApplyFont(lvF, st->uiFont);
+    ListView_SetExtendedListViewStyle(lvF, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+    LVCOLUMNW col{};
+    col.mask = LVCF_TEXT | LVCF_WIDTH;
+    col.pszText = const_cast<LPWSTR>(L"Label / Type");
+    col.cx = S(130, d);
+    ListView_InsertColumn(lvF, 0, &col);
+    col.pszText = const_cast<LPWSTR>(L"Full Path");
+    col.cx = S(400, d);
+    ListView_InsertColumn(lvF, 1, &col);
+    col.pszText = const_cast<LPWSTR>(L"Policy");
+    col.cx = S(124, d);
+    ListView_InsertColumn(lvF, 2, &col);
+    track(lvF);
 
-    addLabel(L"UNC Filter Path:", 442, 36, 96, 20);
+    addLabel(L"UNC Filter:", 28, 198, 76, 20, IDC_LBL_MONITOR_PATH);
     HWND edPath = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                  S(542, d), S(32, d), S(276, d), S(23, d), dlg,
-                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MONITOR_PATH)),
-                                  inst, nullptr);
+                                  S(106, d), S(195, d), S(380, d), S(23, d), dlg,
+                                  reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ED_MONITOR_PATH)), inst, nullptr);
     ApplyFont(edPath, st->uiFont);
     SendMessageW(edPath, EM_SETCUEBANNER, TRUE,
                  reinterpret_cast<LPARAM>(L"Blank = Auto-detect Offline Files shares"));
+    track(edPath);
+    addCheck(L"Use Sync Center for Sync Now", IDC_CHK_SYNC_CENTER_MANUAL, 498, 196, 196, 22);
+    addButton(L"Setup / Redirect Wizard...", IDC_BTN_SETUP_WIZARD, 28, 194, 190, 26);
 
-    addLabel(L"Detected:", 442, 62, 96, 20);
-    addLabel(L"Auto-detecting...", 542, 62, 276, 30, IDC_LBL_DETECTED_SHARES);
-
-    addLabel(L"Poll (sec):", 442, 98, 72, 20);
-    addSpinNumber(IDC_ED_POLL_SEC, IDC_UD_POLL_SEC, L"5", 518, 95, 56, 23, 2, 60);
-
-    addLabel(L"Conflict:", 584, 98, 56, 20);
-    HWND cbConf = addCombo(IDC_CB_CONFLICT, 644, 95, 174, 120);
-    SendMessageW(cbConf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Sync Center"));
+    addGroup(L"Sync Behavior, Startup && Alerts", 14, 238, 692, 186);
+    addLabel(L"Poll (sec):", 30, 264, 68, 20);
+    addSpinNumber(IDC_ED_POLL_SEC, IDC_UD_POLL_SEC, L"5", 100, 261, 56, 23, 2, 60);
+    addLabel(L"Debounce (sec):", 172, 264, 96, 20);
+    addSpinNumber(IDC_ED_DEBOUNCE_SEC, IDC_UD_DEBOUNCE_SEC, L"2", 270, 261, 56, 23, 1, 30);
+    addLabel(L"Conflict Policy:", 344, 264, 92, 20);
+    HWND cbConf = addCombo(IDC_CB_CONFLICT, 440, 261, 248, 120);
+    SendMessageW(cbConf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Ask / Sync Center"));
     SendMessageW(cbConf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Keep Latest"));
     SendMessageW(cbConf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Keep Local"));
     SendMessageW(cbConf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Keep Remote"));
     SendMessageW(cbConf, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Keep Both"));
 
-    addCheck(L"Trigger catch-up sync automatically at startup / logon", IDC_CHK_SYNC_STARTUP,
-             442, 126, 376, 22);
-    addCheck(L"Auto-sync on wake, unlock, and VPN / server reconnect", IDC_CHK_SYNC_RECONNECT,
-             442, 150, 376, 22);
-    addCheck(L"Auto-upload local edits after", IDC_CHK_INSTANT_UPLOAD,
-             442, 174, 202, 22);
-    addSpinNumber(IDC_ED_DEBOUNCE_SEC, IDC_UD_DEBOUNCE_SEC, L"2", 648, 173, 52, 23, 1, 30);
-    addLabel(L"sec", 706, 176, 38, 20);
-    addCheck(L"Route \"Sync Now\" through Windows Sync Center", IDC_CHK_SYNC_CENTER_MANUAL,
-             442, 200, 376, 22);
+    addCheck(L"Catch-up sync at startup", IDC_CHK_SYNC_STARTUP, 30, 294, 210, 22);
+    addCheck(L"Auto-sync on wake / VPN reconnect", IDC_CHK_SYNC_RECONNECT, 248, 294, 230, 22);
+    addCheck(L"Instant debounced upload", IDC_CHK_INSTANT_UPLOAD, 486, 294, 200, 22);
 
-    // Group 4: Windows CSC / VPN Policy & Live 2s SMB RTT (y=240, h=192)
-    addGroup(L"Windows CSC / VPN Policy (Machine-Wide)", 428, 240, 404, 192);
+    addCheck(L"Start SyncCrest when I sign in", IDC_CHK_USER_STARTUP, 30, 320, 230, 22);
+    addCheck(L"Tray alerts & notifications", IDC_CHK_NOTIFICATIONS, 266, 320, 196, 22);
+    addCheck(L"Block shutdown while uploads pending", IDC_CHK_SHUTDOWN_GUARD, 466, 320, 226, 22);
 
-    addLabel(L"Live SMB RTT:", 442, 264, 96, 20);
-    addLabel(L"Measuring SMB host...", 542, 264, 276, 20, IDC_LBL_SMB_RTT, SS_ENDELLIPSIS);
+    addLabel(L"Always Available Offline (deduplicated by parent):", 30, 348, 420, 18, IDC_LBL_PINNED_HDR);
+    HWND lvPin = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, nullptr,
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_NOCOLUMNHEADER,
+                                 S(30, d), S(368, d), S(540, d), S(48, d), dlg,
+                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LV_PINNED)), inst, nullptr);
+    ApplyFont(lvPin, st->uiFont);
+    ListView_SetExtendedListViewStyle(lvPin, LVS_EX_FULLROWSELECT);
+    LVCOLUMNW pcol{};
+    pcol.mask = LVCF_TEXT | LVCF_WIDTH;
+    pcol.pszText = const_cast<LPWSTR>(L"Path");
+    pcol.cx = S(520, d);
+    ListView_InsertColumn(lvPin, 0, &pcol);
+    track(lvPin);
+    addButton(L"Remove / Free Space", IDC_BTN_UNPIN, 578, 376, 114, 28);
 
-    addLabel(L"Slow-Link Mode:", 442, 292, 96, 20);
-    HWND cbSlow = addCombo(IDC_CB_CSC_SLOWLINK, 542, 288, 276, 120);
-    SendMessageW(cbSlow, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Windows Default (Auto ~35 ms)"));
-    SendMessageW(cbSlow, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Always Offline / Fast Local (1 ms - VPN)"));
-    SendMessageW(cbSlow, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Custom Latency Threshold (ms)"));
-    SendMessageW(cbSlow, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Disabled (Always Online)"));
+    // ==================== TAB 2: NETWORK & INTEGRATIONS ====================
+    curTab = TAB_NETWORK;
+    addGroup(L"Connection && Adaptive Tunnel Tuning", 14, 52, 692, 118);
+    addLabel(L"Active Mode: Standard Client (CSC)", 30, 78, 650, 22, IDC_LBL_MODE_SUMMARY);
+    addLabel(L"Measuring server RTT...", 30, 104, 650, 22, IDC_LBL_SMB_RTT);
+    addLabel(L"Tunnel Profile: —", 30, 130, 650, 22, IDC_LBL_TUNNEL_SUMMARY);
 
-    addLabel(L"Latency (ms):", 442, 320, 96, 20);
-    addSpinNumber(IDC_ED_CSC_LATENCY, IDC_UD_CSC_LATENCY, L"150", 542, 317, 68, 23, 1, 5000);
-    addLabel(L"(above RTT switches to Slow-Link)", 616, 320, 202, 20, IDC_LBL_CSC_LATENCY_HINT);
+    addGroup(L"TurnBuckle VPN / zTNA Integration", 14, 180, 692, 120);
+    addCheck(L"Listen for live TurnBuckle VPN status (via local IPC pipe)",
+             IDC_CHK_TB_USER_ENABLED, 30, 206, 460, 22);
+    addLabel(L"TurnBuckle Status: Not detected", 30, 234, 650, 22, IDC_LBL_TB_STATUS);
+    addLabel(L"When enabled in TurnBuckle admin config, SyncCrest reacts instantly to VPN connect/disconnect and tunes chunks for direct vs relay.",
+             30, 260, 650, 32, IDC_LBL_TB_HINT);
 
-    addLabel(L"Bg Sync Interval:", 442, 348, 96, 20);
-    HWND cbBgSync = addCombo(IDC_CB_CSC_BGSYNC, 542, 345, 178, 100);
-    SendMessageW(cbBgSync, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Windows Default (120 min)"));
-    SendMessageW(cbBgSync, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Custom Interval"));
-    addSpinNumber(IDC_ED_CSC_BGMIN, IDC_UD_CSC_BGMIN, L"5", 726, 345, 56, 23, 1, 1440);
-    addLabel(L"min", 786, 348, 32, 20);
+    addGroup(L"Administration && Updates", 14, 310, 692, 114);
+    addLabel(L"Machine-wide settings (Operating Mode, Server, Auth, CSC Policy, and Tunnel overrides) live in Administrator Settings.",
+             30, 338, 650, 26);
+    HWND btnAdmin = addButton(L"Administrator Settings...", IDC_BTN_ADMIN_SETTINGS, 30, 374, 200, 30);
+    SendMessageW(btnAdmin, BCM_SETSHIELD, 0, TRUE);
+    addButton(L"Check for Updates", IDC_BTN_CHECK_UPDATES, 244, 374, 150, 30);
 
-    addCheck(L"Allow Offline Files sync on metered / hotspot networks", IDC_CHK_CSC_METERED,
-             442, 374, 376, 22);
+    // Footer buttons (always visible)
+    curTab = -1;
+    addButton(L"Reset Defaults", IDC_BTN_DEFAULTS, 14, 438, 120, 30);
+    addButton(L"OK", IDC_BTN_OK, 432, 438, 86, 30, BS_DEFPUSHBUTTON);
+    addButton(L"Cancel", IDC_BTN_CANCEL, 526, 438, 86, 30);
+    addButton(L"Apply", IDC_BTN_APPLY, 620, 438, 86, 30);
+}
 
-    HWND btnCscApply = addButton(L"Apply CSC Policy", IDC_BTN_APPLY_CSC_POLICY,
-                                 442, 398, 146, 26);
-    if (!IsProcessElevated() && !st->demoMode) {
-        SendMessageW(btnCscApply, BCM_SETSHIELD, 0, TRUE);
+void HandleSave(HWND dlg, DialogState *st, bool closeAfter) {
+    ReadControls(dlg, st->workingSettings);
+    SaveSettings(st->workingSettings);
+    SetUserStartupEnabled(st->workingSettings.userStartupEnabled);
+    st->originalSettings = st->workingSettings;
+    st->committed = true;
+    SendPreview(st, true);
+    if (closeAfter) {
+        DestroyWindow(dlg);
     }
-    addLabel(L"Matches Windows policy", 596, 403, 222, 20, IDC_LBL_CSC_POLICY_STATUS,
-             SS_ENDELLIPSIS);
-
-    // ==================== FOOTER BUTTONS (y=446) ====================
-    addButton(L"Defaults", IDC_BTN_DEFAULTS, 14, 446, 92, 28);
-    addButton(L"Check for Updates", IDC_BTN_CHECK_UPDATES, 114, 446, 126, 28);
-    addButton(L"Apply", IDC_BTN_APPLY, 564, 446, 84, 28);
-    addButton(L"OK", IDC_BTN_OK, 656, 446, 84, 28, BS_DEFPUSHBUTTON);
-    addButton(L"Cancel", IDC_BTN_CANCEL, 748, 446, 84, 28);
 }
 
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto *st = reinterpret_cast<DialogState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
     switch (msg) {
-        case WM_CREATE: {
+        case WM_NCCREATE: {
             auto *cs = reinterpret_cast<CREATESTRUCTW *>(lParam);
             st = reinterpret_cast<DialogState *>(cs->lpCreateParams);
-            st->selfHwnd = hwnd;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
-            st->dpi = GetWindowDpiSafe(hwnd);
+            st->selfHwnd = hwnd;
+            st->dpi = GetDpiForWindowCompat(hwnd);
+            return TRUE;
+        }
 
-            st->originalCscPolicy = st->demoMode ? NetCachePolicyState{} : ReadNetCachePolicy();
-            st->workingCscPolicy = st->originalCscPolicy;
-
-            CreateFonts(st);
-            BuildControls(hwnd, st);
-            PopulateControlsFromSettings(hwnd, st);
-            SetFocus(GetDlgItem(hwnd, IDC_BTN_OK));
-            ApplyDialogDarkTheme(hwnd, st->theme);
-
+        case WM_CREATE: {
+            if (!st) return -1;
             InitializeCriticalSection(&st->rttCs);
             st->rttCsInit = true;
-            st->rttTargetHost =
-                ResolveRttTargetHost(st->workingSettings.monitoredPath, st->detectedHosts);
             st->rttStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             st->rttWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (st->rttStopEvent && st->rttWakeEvent) {
-                st->rttThread = CreateThread(nullptr, 0, RttProbeThreadProc, st, 0, nullptr);
-            }
+            CreateFonts(st);
+            BuildControls(hwnd, st);
+            PopulateControls(hwnd, st);
+            ShowTab(hwnd, st, TAB_APPEARANCE);
+            ApplyDialogDarkTheme(hwnd, st->theme);
+            st->initialized = true;
+            RefreshRttTarget(st);
+            st->rttThread = CreateThread(nullptr, 0, RttProbeThreadProc, st, 0, nullptr);
             return 0;
-        }
-
-        case DM_GETDEFID:
-            return MAKELRESULT(IDC_BTN_OK, DC_HASDEFID);
-
-        case WM_ERASEBKGND: {
-            if (st && HandleThemeEraseBkgnd(hwnd, reinterpret_cast<HDC>(wParam), st->theme)) {
-                return 1;
-            }
-            break;
-        }
-
-        case WM_CTLCOLORSTATIC:
-        case WM_CTLCOLORBTN:
-        case WM_CTLCOLOREDIT:
-        case WM_CTLCOLORLISTBOX: {
-            if (st) {
-                LRESULT res = 0;
-                if (HandleThemeCtlColor(msg, reinterpret_cast<HDC>(wParam),
-                                        reinterpret_cast<HWND>(lParam), st->theme, res)) {
-                    return res;
-                }
-            }
-            break;
         }
 
         case WM_APP_RTT_UPDATE: {
@@ -765,77 +725,69 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
 
+        case WM_ERASEBKGND:
+            if (st && HandleThemeEraseBkgnd(hwnd, reinterpret_cast<HDC>(wParam), st->theme)) {
+                return 1;
+            }
+            break;
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
+            if (st) {
+                LRESULT r = 0;
+                if (HandleThemeCtlColor(msg, reinterpret_cast<HDC>(wParam),
+                                        reinterpret_cast<HWND>(lParam), st->theme, r)) {
+                    return r;
+                }
+            }
+            break;
+        }
+
         case WM_SETTINGCHANGE: {
             if (st && lParam &&
                 _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
-                RefreshDarkModeMenuThemes();
                 ApplyDialogDarkTheme(hwnd, st->theme);
             }
-            return 0;
+            break;
         }
 
         case WM_HSCROLL: {
             if (st && st->initialized) {
-                ReadControlsIntoWorking(hwnd, st);
+                ReadControls(hwnd, st->workingSettings);
+                SetValueLabelPercent(hwnd, IDC_LBL_OPACITY_VAL, st->workingSettings.bgOpacity);
+                SetValueLabelPx(hwnd, IDC_LBL_RADIUS_VAL, st->workingSettings.cornerRadius);
+                SetValueLabelPercent(hwnd, IDC_LBL_SCALE_VAL, st->workingSettings.scalePercent);
+                SetValueLabelPx(hwnd, IDC_LBL_THICKNESS_VAL, st->workingSettings.arcThickness);
                 SendPreview(st, false);
             }
             return 0;
         }
 
         case WM_COMMAND: {
-            if (!st || !st->initialized) {
-                break;
-            }
-            const int id = LOWORD(wParam);
-            const int code = HIWORD(wParam);
+            if (!st || !st->initialized) break;
+            int id = LOWORD(wParam);
+            int code = HIWORD(wParam);
 
-            if (id == IDC_BTN_APPLY_CSC_POLICY) {
-                ReadControlsIntoWorking(hwnd, st);
-                ApplyPendingCscPolicyFromUi(hwnd, st);
-                return 0;
-            }
-            if (id == IDC_BTN_OK) {
-                ReadControlsIntoWorking(hwnd, st);
-                SendPreview(st, true);
-                if (st->workingCscPolicy != st->originalCscPolicy) {
-                    if (!ApplyPendingCscPolicyFromUi(hwnd, st)) {
-                        return 0;
-                    }
-                }
-                st->committed = true;
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            if (id == IDC_BTN_APPLY) {
-                ReadControlsIntoWorking(hwnd, st);
-                SendPreview(st, true);
-                if (st->workingCscPolicy != st->originalCscPolicy) {
-                    ApplyPendingCscPolicyFromUi(hwnd, st);
-                }
-                return 0;
-            }
-            if (id == IDC_BTN_CANCEL || id == IDCANCEL) {
+            if (id == IDC_TAB_APPEARANCE) { ShowTab(hwnd, st, TAB_APPEARANCE); return 0; }
+            if (id == IDC_TAB_SYNC) { ShowTab(hwnd, st, TAB_SYNC_FOLDERS); return 0; }
+            if (id == IDC_TAB_NETWORK) { ShowTab(hwnd, st, TAB_NETWORK); return 0; }
+
+            if (id == IDC_BTN_OK) { HandleSave(hwnd, st, true); return 0; }
+            if (id == IDC_BTN_APPLY) { HandleSave(hwnd, st, false); return 0; }
+            if (id == IDC_BTN_CANCEL) {
                 st->workingSettings = st->originalSettings;
                 SendPreview(st, false);
-                st->committed = true;
                 DestroyWindow(hwnd);
                 return 0;
             }
             if (id == IDC_BTN_DEFAULTS) {
-                AppSettings def;
-                def.hasSavedPos = st->workingSettings.hasSavedPos;
-                def.posX = st->workingSettings.posX;
-                def.posY = st->workingSettings.posY;
-                def.hasAnchor = st->workingSettings.hasAnchor;
-                def.anchorRight = st->workingSettings.anchorRight;
-                def.anchorBottom = st->workingSettings.anchorBottom;
-                def.anchorOffsetX = st->workingSettings.anchorOffsetX;
-                def.anchorOffsetY = st->workingSettings.anchorOffsetY;
-                st->workingSettings = def;
-                st->workingCscPolicy = NetCachePolicyState{};
-                PopulateControlsFromSettings(hwnd, st);
+                AdminSettings keepAdmin = st->workingSettings.admin;
+                st->workingSettings = AppSettings{};
+                st->workingSettings.admin = keepAdmin;
+                PopulateControls(hwnd, st);
                 SendPreview(st, false);
-                RefreshRttTarget(st);
                 return 0;
             }
             if (id == IDC_BTN_RESET_POS) {
@@ -845,95 +797,89 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 return 0;
             }
             if (id == IDC_BTN_CHECK_UPDATES) {
-                if (st->demoMode) {
-                    MessageBoxW(hwnd, L"Update check is unavailable in preview mode.",
-                                L"Check for Updates", MB_OK | MB_ICONINFORMATION);
-                } else if (st->ownerWidget && IsWindow(st->ownerWidget)) {
+                if (st->ownerWidget && IsWindow(st->ownerWidget)) {
                     PostMessageW(st->ownerWidget, WM_APP_SETTINGS_CHECK_UPDATES, 0, 0);
                 }
                 return 0;
             }
-
-            bool isAppSettingChange =
-                (code == CBN_SELCHANGE &&
-                 (id == IDC_CB_DISPLAY_MODE || id == IDC_CB_BG_STYLE ||
-                  id == IDC_CB_TEXT_COLOR || id == IDC_CB_CONFLICT)) ||
-                (code == BN_CLICKED &&
-                 (id == IDC_CHK_SHOW_LABEL || id == IDC_CHK_SHOW_COUNT ||
-                  id == IDC_CHK_TEXT_SHADOW || id == IDC_CHK_SHOW_SPEED ||
-                  id == IDC_CHK_SHOW_ETA || id == IDC_CHK_SYNC_STARTUP ||
-                  id == IDC_CHK_SYNC_RECONNECT || id == IDC_CHK_INSTANT_UPLOAD ||
-                  id == IDC_CHK_SYNC_CENTER_MANUAL || id == IDC_CHK_SHUTDOWN_GUARD ||
-                  id == IDC_CHK_LOCK_POS || id == IDC_CHK_NOTIFICATIONS)) ||
-                (code == EN_CHANGE &&
-                 (id == IDC_ED_POLL_SEC || id == IDC_ED_MONITOR_PATH || id == IDC_ED_DEBOUNCE_SEC));
-
-            bool isCscPolicyChange =
-                (code == CBN_SELCHANGE &&
-                 (id == IDC_CB_CSC_SLOWLINK || id == IDC_CB_CSC_BGSYNC)) ||
-                (code == BN_CLICKED && id == IDC_CHK_CSC_METERED) ||
-                (code == EN_CHANGE &&
-                 (id == IDC_ED_CSC_LATENCY || id == IDC_ED_CSC_BGMIN));
-
-            if (isAppSettingChange || isCscPolicyChange) {
-                ReadControlsIntoWorking(hwnd, st);
-                if (isAppSettingChange) {
-                    SendPreview(st, false);
-                    if (id == IDC_ED_MONITOR_PATH) {
-                        RefreshRttTarget(st);
+            if (id == IDC_BTN_ADMIN_SETTINGS) {
+                if (st->ownerWidget && IsWindow(st->ownerWidget)) {
+                    PostMessageW(st->ownerWidget, WM_APP_SETTINGS_OPEN_ADMIN, 0, 0);
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_SETUP_WIZARD) {
+                if (st->ownerWidget && IsWindow(st->ownerWidget)) {
+                    PostMessageW(st->ownerWidget, WM_APP_SETTINGS_OPEN_WIZARD, 0, 0);
+                }
+                return 0;
+            }
+            if (id == IDC_BTN_UNPIN) {
+                HWND lv = GetDlgItem(hwnd, IDC_LV_PINNED);
+                int sel = lv ? ListView_GetNextItem(lv, -1, LVNI_SELECTED) : -1;
+                if (sel >= 0 && st->ownerWidget && IsWindow(st->ownerWidget)) {
+                    wchar_t buf[MAX_PATH * 2]{};
+                    ListView_GetItemText(lv, sel, 0, buf, ARRAYSIZE(buf));
+                    if (buf[0] != L'\0') {
+                        auto *pathPtr = new std::wstring(buf);
+                        PostMessageW(st->ownerWidget, WM_APP_SETTINGS_UNPIN_PATH, 0,
+                                     reinterpret_cast<LPARAM>(pathPtr));
                     }
                 }
                 return 0;
             }
-            break;
+
+            if (code == CBN_SELCHANGE || code == BN_CLICKED || code == EN_CHANGE) {
+                ReadControls(hwnd, st->workingSettings);
+                UpdateDependentControlStates(hwnd, st->workingSettings);
+                if (id == IDC_ED_MONITOR_PATH) {
+                    RefreshRttTarget(st);
+                }
+                if (id == IDC_CB_DISPLAY_MODE || id == IDC_CB_BG_STYLE ||
+                    id == IDC_CB_TEXT_COLOR || id == IDC_CHK_TEXT_SHADOW ||
+                    id == IDC_CHK_SHOW_LABEL || id == IDC_CHK_SHOW_COUNT ||
+                    id == IDC_CHK_SHOW_SPEED || id == IDC_CHK_SHOW_ETA ||
+                    id == IDC_CHK_LOCK_POS) {
+                    SendPreview(st, false);
+                }
+            }
+            return 0;
         }
 
-        case WM_CLOSE: {
+        case WM_CLOSE:
             if (st && !st->committed) {
                 st->workingSettings = st->originalSettings;
                 SendPreview(st, false);
             }
             DestroyWindow(hwnd);
             return 0;
-        }
 
-        case WM_DESTROY: {
+        case WM_DESTROY:
             if (st) {
                 if (st->rttStopEvent) SetEvent(st->rttStopEvent);
                 if (st->rttWakeEvent) SetEvent(st->rttWakeEvent);
                 if (st->rttThread) {
-                    WaitForSingleObject(st->rttThread, 3500);
+                    WaitForSingleObject(st->rttThread, 3000);
                     CloseHandle(st->rttThread);
                     st->rttThread = nullptr;
                 }
-                if (st->rttStopEvent) {
-                    CloseHandle(st->rttStopEvent);
-                    st->rttStopEvent = nullptr;
-                }
-                if (st->rttWakeEvent) {
-                    CloseHandle(st->rttWakeEvent);
-                    st->rttWakeEvent = nullptr;
-                }
+                if (st->rttStopEvent) { CloseHandle(st->rttStopEvent); st->rttStopEvent = nullptr; }
+                if (st->rttWakeEvent) { CloseHandle(st->rttWakeEvent); st->rttWakeEvent = nullptr; }
                 if (st->ownerWidget && IsWindow(st->ownerWidget)) {
                     PostMessageW(st->ownerWidget, WM_APP_SETTINGS_CLOSED, 0, 0);
                 }
             }
             return 0;
-        }
 
-        case WM_NCDESTROY: {
+        case WM_NCDESTROY:
             if (st) {
-                if (st->rttCsInit) {
-                    DeleteCriticalSection(&st->rttCs);
-                    st->rttCsInit = false;
-                }
+                if (st->rttCsInit) { DeleteCriticalSection(&st->rttCs); st->rttCsInit = false; }
                 if (st->uiFont) DeleteObject(st->uiFont);
                 if (st->boldFont) DeleteObject(st->boldFont);
                 delete st;
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             return 0;
-        }
     }
 
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -941,9 +887,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
 bool RegisterSettingsClass(HINSTANCE inst) {
     static bool registered = false;
-    if (registered) {
-        return true;
-    }
+    if (registered) return true;
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = SettingsWndProc;
@@ -962,29 +906,21 @@ bool RegisterSettingsClass(HINSTANCE inst) {
 }  // namespace
 
 HWND OpenSettingsDialog(HWND ownerWidget, const AppSettings &currentSettings,
-                        const std::wstring &detectedSharesText,
-                        const std::vector<std::wstring> &detectedHosts,
-                        bool demoMode) {
+                        const SettingsDialogContext &ctx) {
     HINSTANCE inst = GetModuleHandleW(nullptr);
-    if (!RegisterSettingsClass(inst)) {
-        return nullptr;
-    }
+    if (!RegisterSettingsClass(inst)) return nullptr;
 
     auto *st = new DialogState();
     st->ownerWidget = ownerWidget;
     st->originalSettings = currentSettings;
     st->workingSettings = currentSettings;
-    st->detectedShares = detectedSharesText;
-    st->detectedHosts = detectedHosts;
-    st->demoMode = demoMode;
+    st->ctx = ctx;
 
-    UINT dpi = GetWindowDpiSafe(ownerWidget);
+    UINT dpi = GetDpiForWindowCompat(ownerWidget);
     RECT workArea{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
 
-    const int clientW = S(846, dpi);
-    const int clientH = S(492, dpi);
-    RECT rc{0, 0, clientW, clientH};
+    RECT rc{0, 0, S(720, dpi), S(482, dpi)};
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE,
                        WS_EX_DLGMODALFRAME);
     int wndW = rc.right - rc.left;
@@ -994,31 +930,26 @@ HWND OpenSettingsDialog(HWND ownerWidget, const AppSettings &currentSettings,
 
     HWND dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME, SETTINGS_WND_CLASS,
-        L"SyncCrest - Settings",
+        L"SyncCrest - User Settings",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
         x, y, wndW, wndH, nullptr, nullptr, inst, st);
-
     if (!dlg) {
         delete st;
         return nullptr;
     }
-
     SetForegroundWindow(dlg);
     return dlg;
 }
 
-void UpdateSettingsDialogSharesInfo(HWND settingsHwnd, const std::wstring &detectedSharesText,
-                                    const std::vector<std::wstring> &detectedHosts) {
-    if (!settingsHwnd || !IsWindow(settingsHwnd)) {
-        return;
-    }
+void UpdateSettingsDialogSharesInfo(HWND settingsHwnd, const SettingsDialogContext &ctx) {
+    if (!settingsHwnd || !IsWindow(settingsHwnd)) return;
     auto *st = reinterpret_cast<DialogState *>(GetWindowLongPtrW(settingsHwnd, GWLP_USERDATA));
-    if (st) {
-        st->detectedShares = detectedSharesText;
-        st->detectedHosts = detectedHosts;
-        SetDlgItemTextW(settingsHwnd, IDC_LBL_DETECTED_SHARES, detectedSharesText.c_str());
-        RefreshRttTarget(st);
-    }
+    if (!st) return;
+    st->ctx = ctx;
+    PopulateFoldersList(settingsHwnd, st);
+    PopulatePinnedList(settingsHwnd, st);
+    PopulateNetworkTabText(settingsHwnd, st);
+    RefreshRttTarget(st);
 }
 
 }  // namespace synccrest
