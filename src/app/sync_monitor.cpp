@@ -3596,6 +3596,21 @@ SyncSnapshot SyncMonitor::GetSnapshot() const {
     copy.operatingMode = MODE_CSC;
     copy.turnBuckle = turnBuckle_;
     copy.monitoredFolderPaths = copy.targetPaths;
+
+    core::TunnelMetrics tm;
+    tm.rttMs = snapshot_.lastSmbRttMs >= 0.0 ? snapshot_.lastSmbRttMs : turnBuckle_.rttMs;
+    tm.throughputBytesPerSec = snapshot_.transferBytesPerSec;
+    tm.isVpn = turnBuckle_.IsConnected();
+    tm.isRelayed = turnBuckle_.IsRelayed();
+    tm.isMetered = turnBuckle_.isMetered;
+
+    core::TunnelManualOverrides ov;
+    ov.mode = static_cast<core::TunnelTuningMode>(settings_.admin.tunnelTuningMode);
+    ov.chunkSizeKb = static_cast<uint32_t>(settings_.admin.manualChunkSizeKb);
+    ov.maxConcurrentStreams = static_cast<uint32_t>(settings_.admin.manualMaxStreams);
+    ov.enableCompression = settings_.admin.compressionEnabled;
+    copy.activeTunnelProfile = core::ComputeTunnelProfile(tm, ov);
+
     LeaveCriticalSection(&cs_);
     return copy;
 }
@@ -5087,6 +5102,90 @@ std::wstring FormatTimestampCompact(const SYSTEMTIME &localTime) {
 }
 
 bool QueryOneShotStatusJson(const AppSettings &settings, std::string &outJson) {
+    if (settings.admin.operatingMode == MODE_ENHANCED) {
+        bool reachable = false;
+        double rttMs = -1.0;
+        if (!settings.admin.serverHost.empty()) {
+            WSADATA wsaData{};
+            bool wsaStarted = (WSAStartup(MAKEWORD(2, 2), &wsaData) == 0);
+            double measured = 0.0;
+            if (MeasureTcpPortRtt(settings.admin.serverHost, settings.admin.serverPort,
+                                  900, measured)) {
+                reachable = true;
+                rttMs = measured;
+            }
+            if (wsaStarted) WSACleanup();
+        }
+        const char *stateKey = settings.admin.serverHost.empty()
+                                   ? "no_shares"
+                                   : (reachable ? "synced" : "offline_waiting");
+        const wchar_t *statusTxt = settings.admin.serverHost.empty()
+                                       ? L"Setup Required"
+                                       : (reachable ? L"Connected" : L"Server Unreachable");
+        std::string j = "{";
+        j += "\"app\":";
+        AppendJsonEscaped(j, APP_NAME);
+        j += ",\"version\":";
+        AppendJsonEscaped(j, APP_VERSION_STR);
+        j += ",\"operatingMode\":\"enhanced\"";
+        j += ",\"state\":\"";
+        j += stateKey;
+        j += "\",\"statusText\":";
+        AppendJsonEscaped(j, statusTxt);
+        j += ",\"serverHost\":";
+        AppendJsonEscaped(j, settings.admin.serverHost);
+        j += ",\"serverPort\":" + std::to_string(settings.admin.serverPort);
+        j += ",\"serverReachable\":";
+        j += (reachable ? "true" : "false");
+        if (rttMs >= 0.0) {
+            char rttBuf[32]{};
+            std::snprintf(rttBuf, sizeof(rttBuf), "%.1f", rttMs);
+            j += ",\"smbRttMs\":";
+            j += rttBuf;
+            j += ",\"serverRttMs\":";
+            j += rttBuf;
+        } else {
+            j += ",\"smbRttMs\":-1,\"serverRttMs\":-1";
+        }
+        j += ",\"cscEnabled\":false,\"cscActive\":false";
+        j += ",\"connectMode\":\"";
+        j += (reachable ? "online" : "offline");
+        j += "\",\"monitoredShares\":[";
+        bool first = true;
+        for (const auto &p : settings.folderPairs) {
+            if (!p.enabled) continue;
+            if (!first) j += ",";
+            first = false;
+            AppendJsonEscaped(j, p.localPath);
+        }
+        j += "],\"pendingItems\":[]}";
+        outJson = std::move(j);
+        return true;
+    }
+
+    if (settings.admin.operatingMode == MODE_SERVER) {
+        ServiceStatusInfo svc = QueryServiceStatusInfo(SVC_NAME);
+        std::string j = "{";
+        j += "\"app\":";
+        AppendJsonEscaped(j, APP_NAME);
+        j += ",\"version\":";
+        AppendJsonEscaped(j, APP_VERSION_STR);
+        j += ",\"operatingMode\":\"server\"";
+        j += ",\"state\":\"";
+        j += (svc.running ? "synced" : "offline_waiting");
+        j += "\",\"statusText\":";
+        AppendJsonEscaped(j, svc.running ? L"Server Running" : L"Server Stopped");
+        j += ",\"serverPort\":" + std::to_string(settings.admin.serverPort);
+        j += ",\"serverHeadless\":";
+        j += (settings.admin.serverHeadless ? "true" : "false");
+        j += ",\"serviceRunning\":";
+        j += (svc.running ? "true" : "false");
+        j += ",\"cscEnabled\":false,\"cscActive\":false";
+        j += ",\"monitoredShares\":[],\"pendingItems\":[]}";
+        outJson = std::move(j);
+        return true;
+    }
+
     CscStatus csc = QueryOfflineFilesStatus();
     IOfflineFilesCacheCompat *comCache = nullptr;
     if (csc.enabled && csc.active) {

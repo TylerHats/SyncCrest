@@ -494,6 +494,11 @@ static void TestJsonLite() {
     assert(!ParseJson(deep, bad, &err));
     // Trailing garbage rejected
     assert(!ParseJson("{\"a\":1} garbage", bad));
+    // Malformed strings / commas / unicode escapes rejected
+    assert(!ParseJson("{\"a\":\"unterminated", bad));
+    assert(!ParseJson("{\"a\":1,}", bad));
+    assert(!ParseJson("[1,2,]", bad));
+    assert(!ParseJson("{\"a\":\"\\uZZZZ\"}", bad));
 }
 
 static void TestLz4Codec() {
@@ -541,6 +546,16 @@ static void TestLz4Codec() {
     assert(ShouldSkipCompression("report.docx"));
     assert(!ShouldSkipCompression("notes.txt"));
     assert(!ShouldSkipCompression("data.csv"));
+
+    // Malformed compressed input safety checks
+    const uint8_t truncLit[] = {0xF0};  // 15 + extra byte literal length missing
+    assert(!Lz4DecompressBlock(truncLit, sizeof(truncLit), 64, decomp));
+    const uint8_t zeroOff[] = {0x10, 'A', 0x00, 0x00};  // offset == 0 invalid
+    assert(!Lz4DecompressBlock(zeroOff, sizeof(zeroOff), 64, decomp));
+    const uint8_t badOff[] = {0x10, 'A', 0x05, 0x00};  // offset > output pos
+    assert(!Lz4DecompressBlock(badOff, sizeof(badOff), 64, decomp));
+    const uint8_t overrun[] = {0x50, 'A', 'B', 'C', 'D', 'E'};  // 5 bytes into max 2
+    assert(!Lz4DecompressBlock(overrun, sizeof(overrun), 2, decomp));
 }
 
 static void TestTunnelTuner() {
@@ -586,6 +601,12 @@ static void TestPinDedup() {
     assert(dedup[0] == L"C:\\Users\\alex\\SyncCrest\\Documents");
     assert(dedup[1] == L"C:\\Users\\alex\\SyncCrest\\Pictures\\Trip");
     assert(dedup[2] == L"C:\\Users\\alex\\SyncCrest\\Documents2\\Keep.txt");
+
+    std::vector<std::wstring> edge = {L"", L"   ", L"C:\\A\\", L"c:/a/sub", L"C:\\A2\\file.txt"};
+    auto edgeDedup = DeduplicatePinnedPaths(edge);
+    assert(edgeDedup.size() == 2);
+    assert(edgeDedup[0] == L"C:\\A");
+    assert(edgeDedup[1] == L"C:\\A2\\file.txt");
 }
 
 static void TestProtocolFraming() {
@@ -630,6 +651,35 @@ static void TestProtocolFraming() {
     assert(!IsSafeRelativePath("a/b*c.txt"));
     assert(!IsSafeRelativePath("a/b?c.txt"));
     assert(!IsSafeRelativePath(std::string("a\x01b.txt", 7)));
+
+    // Header validation & LZ4 bomb protection
+    FrameHeader badHdr{};
+    std::vector<uint8_t> badMagic(kFrameHeaderSize, 0);
+    assert(!DecodeFrameHeader(badMagic.data(), badHdr));
+
+    FrameHeader hugeHdr{};
+    hugeHdr.type = FrameType::ChunkData;
+    hugeHdr.flags = 0;
+    hugeHdr.streamId = 1;
+    hugeHdr.payloadLen = kMaxFramePayload + 1u;
+    uint8_t hugeHdrBytes[kFrameHeaderSize]{};
+    EncodeFrameHeader(hugeHdr, hugeHdrBytes);
+    assert(!DecodeFrameHeader(hugeHdrBytes, badHdr));
+
+    WireFrame bombFrame;
+    bombFrame.header.type = FrameType::ChunkData;
+    bombFrame.header.flags = FLAG_LZ4;
+    uint32_t hugeRaw = kMaxFramePayload + 1024u;
+    bombFrame.payload.resize(8, 0);
+    WriteLe32(bombFrame.payload.data(), hugeRaw);
+    std::vector<uint8_t> unwrapped;
+    assert(!UnwrapFramePayload(bombFrame, unwrapped));
+
+    WireFrame shortLz4;
+    shortLz4.header.type = FrameType::ChunkData;
+    shortLz4.header.flags = FLAG_LZ4;
+    shortLz4.payload = {1, 2};
+    assert(!UnwrapFramePayload(shortLz4, unwrapped));
 }
 
 static void TestTurnBuckleProtocol() {
