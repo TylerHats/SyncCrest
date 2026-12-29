@@ -216,6 +216,10 @@ DWORD WINAPI ServerIndexer::WatchShareThreadProc(LPVOID param) {
     std::vector<BYTE> buf(65536u);
     OVERLAPPED ov{};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) {
+        CloseHandle(dir);
+        return 0;
+    }
     while (WaitForSingleObject(ss->stopEvent, 0) != WAIT_OBJECT_0) {
         ResetEvent(ov.hEvent);
         DWORD bytes = 0;
@@ -229,6 +233,8 @@ DWORD WINAPI ServerIndexer::WatchShareThreadProc(LPVOID param) {
         DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
         if (w != WAIT_OBJECT_0) {
             CancelIo(dir);
+            DWORD dummy = 0;
+            GetOverlappedResult(dir, &ov, &dummy, TRUE);
             break;
         }
         if (!GetOverlappedResult(dir, &ov, &bytes, FALSE)) continue;
