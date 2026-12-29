@@ -8,6 +8,7 @@
 #include <gdiplus.h>
 #include <exdisp.h>
 #include <knownfolders.h>
+#include <sddl.h>
 #include <servprov.h>
 #include <shellapi.h>
 #include <shldisp.h>
@@ -28,6 +29,7 @@
 #include "../common/csc_helper.h"
 #include "../common/netcache_policy.h"
 #include "../common/theme_helper.h"
+#include "../core/json_lite.h"
 
 namespace synccrest {
 
@@ -71,8 +73,10 @@ struct InstallOptions {
     bool serverHeadless = false;
     std::wstring serverHost;
     int serverPort = 9443;
+    bool portExplicit = false;
     std::wstring serverToken;
     int serverAuthMode = 2;        // 0=SSPI, 1=Token, 2=Both
+    bool authExplicit = false;
     bool disableCsc = false;
 
     // Optional HKLM default overrides from silent install switches
@@ -352,8 +356,9 @@ FNFDINOTIFY(FdiNotify) {
 }
 
 bool ExtractCabResourceToDir(int resId, const std::wstring &destDir, DWORD &outAppBytes,
-                             DWORD &outUninstBytes, std::wstring &outErr) {
+                             DWORD &outSvcBytes, DWORD &outUninstBytes, std::wstring &outErr) {
     outAppBytes = 0;
+    outSvcBytes = 0;
     outUninstBytes = 0;
     HRSRC hrsrc = FindResourceW(nullptr, MAKEINTRESOURCEW(resId), RT_RCDATA);
     if (!hrsrc) {
@@ -408,6 +413,7 @@ bool ExtractCabResourceToDir(int resId, const std::wstring &destDir, DWORD &outA
     }
 
     outAppBytes = ctx.appBytes;
+    outSvcBytes = ctx.svcBytes;
     outUninstBytes = ctx.uninstBytes;
     return true;
 }
@@ -444,6 +450,147 @@ void WriteRegStr(HKEY hKey, LPCWSTR name, const std::wstring &val) {
 
 void WriteRegDword(HKEY hKey, LPCWSTR name, DWORD val) {
     RegSetValueExW(hKey, name, 0, REG_DWORD, reinterpret_cast<const BYTE *>(&val), sizeof(val));
+}
+
+bool EnsureServerConfigForInstaller(int port, int authMode, bool portExplicit, bool authExplicit) {
+    PWSTR pd = nullptr;
+    std::wstring base = L"C:\\ProgramData";
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &pd)) && pd) {
+        base = pd;
+        CoTaskMemFree(pd);
+    }
+    std::wstring dir = base + L"\\SyncCrest";
+    std::wstring cfgPath = dir + L"\\server_config.json";
+
+    bool exists = false;
+    core::JsonValue j = core::JsonValue::MakeObject();
+    HANDLE hRead = CreateFileW(cfgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hRead != INVALID_HANDLE_VALUE) {
+        exists = true;
+        DWORD sz = GetFileSize(hRead, nullptr);
+        if (sz != INVALID_FILE_SIZE && sz > 0 && sz <= 4u * 1024u * 1024u) {
+            std::string raw(sz, '\0');
+            DWORD rd = 0;
+            if (ReadFile(hRead, &raw[0], sz, &rd, nullptr)) {
+                raw.resize(rd);
+                core::JsonValue parsed;
+                if (core::ParseJson(raw, parsed) && parsed.IsObject()) {
+                    j = std::move(parsed);
+                }
+            }
+        }
+        CloseHandle(hRead);
+    }
+
+    if (exists && !portExplicit && !authExplicit) {
+        return true;
+    }
+
+    const char *authStr = (authMode == 0) ? "sspi" : (authMode == 1 ? "token" : "both");
+    int clampedPort = (std::max)(1, (std::min)(65535, port));
+    if (!exists) {
+        j["listen_port"] = clampedPort;
+        j["tls_cert_thumbprint"] = "";
+        j["auth_mode"] = authStr;
+        j["auto_tune_defaults"] = true;
+        j["compression_enabled"] = true;
+        j["max_streams_per_client"] = 8;
+        j["max_chunk_size_kb"] = 1024;
+        j["turnbuckle_enabled"] = true;
+        j["shares"] = core::JsonValue::MakeArray();
+        j["tokens"] = core::JsonValue::MakeArray();
+    } else {
+        if (portExplicit) j["listen_port"] = clampedPort;
+        if (authExplicit) j["auth_mode"] = authStr;
+    }
+
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::string text = core::SerializeJson(j, true);
+    std::wstring tmpPath = cfgPath + L".tmp";
+
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = sd;
+        sa.bInheritHandle = FALSE;
+    }
+    HANDLE hWrite = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, sd ? &sa : nullptr,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (sd) LocalFree(sd);
+    if (hWrite == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(hWrite, text.data(), static_cast<DWORD>(text.size()), &wr, nullptr);
+    CloseHandle(hWrite);
+    if (!ok || wr != static_cast<DWORD>(text.size())) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return MoveFileExW(tmpPath.c_str(), cfgPath.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+}
+
+void LoadExistingInstallDefaults(InstallOptions &opts) {
+    auto readStr = [](HKEY hKey, LPCWSTR name, std::wstring &out) -> bool {
+        DWORD type = 0, size = 0;
+        if (RegQueryValueExW(hKey, name, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
+            (type != REG_SZ && type != REG_EXPAND_SZ) || size < sizeof(wchar_t)) {
+            return false;
+        }
+        std::wstring buf(size / sizeof(wchar_t), L'\0');
+        if (RegQueryValueExW(hKey, name, nullptr, &type,
+                             reinterpret_cast<LPBYTE>(&buf[0]), &size) == ERROR_SUCCESS) {
+            size_t nul = buf.find(L'\0');
+            if (nul != std::wstring::npos) buf.resize(nul);
+            out = buf;
+            return true;
+        }
+        return false;
+    };
+    auto readDword = [](HKEY hKey, LPCWSTR name, DWORD &out) -> bool {
+        DWORD type = 0, val = 0, sz = sizeof(val);
+        if (RegQueryValueExW(hKey, name, nullptr, &type,
+                             reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS &&
+            type == REG_DWORD) {
+            out = val;
+            return true;
+        }
+        return false;
+    };
+
+    HKEY hUninst = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, REG_UNINSTALL_KEY, 0,
+                      KEY_READ | KEY_WOW64_64KEY, &hUninst) == ERROR_SUCCESS) {
+        std::wstring loc;
+        if (readStr(hUninst, L"InstallLocation", loc) && !loc.empty()) {
+            opts.installDir = TrimTrailingSlash(loc);
+        }
+        RegCloseKey(hUninst);
+    }
+
+    HKEY hSet = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, REG_SETTINGS_KEY, 0,
+                      KEY_READ | KEY_WOW64_64KEY, &hSet) == ERROR_SUCCESS) {
+        DWORD dw = 0;
+        if (readDword(hSet, L"OperatingMode", dw)) {
+            opts.operatingMode = (std::max)(0, (std::min)(2, static_cast<int>(dw)));
+        }
+        if (readDword(hSet, L"ServerHeadless", dw)) {
+            opts.serverHeadless = (dw != 0);
+        }
+        std::wstring host;
+        if (readStr(hSet, L"ServerHost", host) && !host.empty()) {
+            opts.serverHost = host;
+        }
+        if (readDword(hSet, L"ServerPort", dw)) {
+            opts.serverPort = (std::max)(1, (std::min)(65535, static_cast<int>(dw)));
+        }
+        if (readDword(hSet, L"ServerAuthMode", dw)) {
+            opts.serverAuthMode = (std::max)(0, (std::min)(2, static_cast<int>(dw)));
+        }
+        RegCloseKey(hSet);
+    }
 }
 
 void ApplyCliDefaultsToRegistry(const InstallOptions &opts) {
@@ -738,8 +885,9 @@ InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
     std::wstring appExe = dir + L"\\" + APP_EXE_NAME;
     std::wstring uninstExe = dir + L"\\" + UNINSTALL_EXE_NAME;
     DWORD appBytes = 0;
+    DWORD svcBytes = 0;
     DWORD uninstBytes = 0;
-    if (!ExtractCabResourceToDir(IDR_PAYLOAD_CAB, dir, appBytes, uninstBytes, res.errorMsg)) {
+    if (!ExtractCabResourceToDir(IDR_PAYLOAD_CAB, dir, appBytes, svcBytes, uninstBytes, res.errorMsg)) {
         return res;
     }
 
@@ -786,6 +934,11 @@ InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
         RegCloseKey(modeKey);
     }
 
+    if (opts.operatingMode == 2) {
+        EnsureServerConfigForInstaller(opts.serverPort, opts.serverAuthMode,
+                                       opts.portExplicit, opts.authExplicit);
+    }
+
     std::wstring svcExe = dir + L"\\" + SVC_EXE_NAME;
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
     if (scm) {
@@ -804,6 +957,14 @@ InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
             }
             if (svc) {
                 StartServiceW(svc, 0, nullptr);
+                CloseServiceHandle(svc);
+            }
+        } else {
+            SC_HANDLE svc = OpenServiceW(scm, SVC_NAME, SERVICE_CHANGE_CONFIG);
+            if (svc) {
+                ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_DEMAND_START,
+                                     SERVICE_NO_CHANGE, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, nullptr, nullptr);
                 CloseServiceHandle(svc);
             }
         }
@@ -847,7 +1008,7 @@ InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
         wchar_t dateStr[16]{};
         _snwprintf_s(dateStr, ARRAYSIZE(dateStr), _TRUNCATE, L"%04d%02d%02d",
                      st.wYear, st.wMonth, st.wDay);
-        DWORD estKb = (appBytes + uninstBytes + 1023u) / 1024u;
+        DWORD estKb = (appBytes + svcBytes + uninstBytes + 1023u) / 1024u;
 
         WriteRegStr(uninstKey, L"DisplayName", APP_NAME);
         WriteRegStr(uninstKey, L"DisplayVersion", APP_VERSION_STR);
@@ -1186,7 +1347,8 @@ LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 
         case WM_CTLCOLORSTATIC:
         case WM_CTLCOLORBTN:
-        case WM_CTLCOLOREDIT: {
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX: {
             LRESULT res = 0;
             if (HandleThemeCtlColor(msg, reinterpret_cast<HDC>(wParam),
                                     reinterpret_cast<HWND>(lParam), g_inst.theme, res)) {
@@ -1256,6 +1418,13 @@ LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 EnableWindow(GetDlgItem(hwnd, IDC_BTN_CANCEL), FALSE);
                 EnableWindow(GetDlgItem(hwnd, IDC_ED_INSTALL_DIR), FALSE);
                 EnableWindow(GetDlgItem(hwnd, IDC_BTN_BROWSE), FALSE);
+                EnableWindow(GetDlgItem(hwnd, IDC_CB_MODE), FALSE);
+                EnableWindow(GetDlgItem(hwnd, IDC_ED_SERVER_HOST), FALSE);
+                EnableWindow(GetDlgItem(hwnd, IDC_CHK_HEADLESS), FALSE);
+                EnableWindow(GetDlgItem(hwnd, IDC_CHK_STARTUP), FALSE);
+                EnableWindow(GetDlgItem(hwnd, IDC_CHK_SHORTCUT), FALSE);
+                EnableWindow(GetDlgItem(hwnd, IDC_CHK_ENABLE_CSC), FALSE);
+                EnableWindow(GetDlgItem(hwnd, IDC_CHK_LAUNCH), FALSE);
 
                 InstallResult res = RunInstallation(g_inst.opts, hwnd);
                 g_inst.installing = false;
@@ -1267,6 +1436,15 @@ LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                     EnableWindow(GetDlgItem(hwnd, IDC_BTN_CANCEL), TRUE);
                     EnableWindow(GetDlgItem(hwnd, IDC_ED_INSTALL_DIR), TRUE);
                     EnableWindow(GetDlgItem(hwnd, IDC_BTN_BROWSE), TRUE);
+                    EnableWindow(GetDlgItem(hwnd, IDC_CB_MODE), TRUE);
+                    EnableWindow(GetDlgItem(hwnd, IDC_ED_SERVER_HOST), g_inst.opts.operatingMode == 1);
+                    EnableWindow(GetDlgItem(hwnd, IDC_CHK_HEADLESS), g_inst.opts.operatingMode == 2);
+                    EnableWindow(GetDlgItem(hwnd, IDC_CHK_STARTUP), TRUE);
+                    EnableWindow(GetDlgItem(hwnd, IDC_CHK_SHORTCUT), TRUE);
+                    EnableWindow(GetDlgItem(hwnd, IDC_CHK_ENABLE_CSC),
+                                 !g_inst.csc.enabled && g_inst.csc.apiAvailable &&
+                                     g_inst.opts.operatingMode == 0);
+                    EnableWindow(GetDlgItem(hwnd, IDC_CHK_LAUNCH), TRUE);
                     return 0;
                 }
 
@@ -1286,6 +1464,11 @@ LRESULT CALLBACK InstallerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             }
             break;
         }
+
+        case WM_CLOSE:
+            if (g_inst.installing) return 0;
+            DestroyWindow(hwnd);
+            return 0;
 
         case WM_DESTROY:
             if (g_inst.uiFont) DeleteObject(g_inst.uiFont);
@@ -1313,6 +1496,7 @@ bool ParseOnOffValue(LPCWSTR val, bool &out) {
 
 void ParseInstallerArgs(InstallOptions &opts) {
     opts.installDir = GetDefaultInstallDir();
+    LoadExistingInstallDefaults(opts);
 
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -1440,13 +1624,19 @@ void ParseInstallerArgs(InstallOptions &opts) {
             if (colon != std::wstring::npos && colon > 0 && colon + 1 < sv.size()) {
                 opts.serverHost = sv.substr(0, colon);
                 int p = _wtoi(sv.substr(colon + 1).c_str());
-                if (p >= 1 && p <= 65535) opts.serverPort = p;
+                if (p >= 1 && p <= 65535) {
+                    opts.serverPort = p;
+                    opts.portExplicit = true;
+                }
             } else {
                 opts.serverHost = sv;
             }
         } else if (_wcsnicmp(a, L"/PORT=", 6) == 0) {
             int p = _wtoi(a + 6);
-            if (p >= 1 && p <= 65535) opts.serverPort = p;
+            if (p >= 1 && p <= 65535) {
+                opts.serverPort = p;
+                opts.portExplicit = true;
+            }
         } else if (_wcsnicmp(a, L"/TOKEN=", 7) == 0) {
             opts.serverToken = a + 7;
         } else if (_wcsnicmp(a, L"/AUTH=", 6) == 0) {
@@ -1454,6 +1644,7 @@ void ParseInstallerArgs(InstallOptions &opts) {
             if (_wcsicmp(v, L"SSPI") == 0) opts.serverAuthMode = 0;
             else if (_wcsicmp(v, L"TOKEN") == 0) opts.serverAuthMode = 1;
             else opts.serverAuthMode = 2;
+            opts.authExplicit = true;
         }
     }
     LocalFree(argv);

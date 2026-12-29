@@ -108,6 +108,10 @@ struct DialogTheme {
     HBRUSH surfaceBrush = nullptr;
     HBRUSH headerBgBrush = nullptr;
 
+    DialogTheme() = default;
+    DialogTheme(const DialogTheme &) = delete;
+    DialogTheme &operator=(const DialogTheme &) = delete;
+
     ~DialogTheme() { ReleaseBrushes(); }
 
     void ReleaseBrushes() {

@@ -264,7 +264,9 @@ inline bool StopRunningWidgetInstances(DWORD timeoutMs = 3500) {
             [](HWND hwnd, LPARAM lp) -> BOOL {
                 wchar_t cls[128]{};
                 if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0 &&
-                    _wcsicmp(cls, APP_WND_CLASS) == 0) {
+                    (_wcsicmp(cls, APP_WND_CLASS) == 0 ||
+                     _wcsicmp(cls, SERVER_GUI_WND_CLASS) == 0 ||
+                     _wcsicmp(cls, L"SyncCrest_ServerTrayHidden") == 0)) {
                     const auto *c = reinterpret_cast<const EnumCtx *>(lp);
                     PostMessageW(hwnd, c->msg, 0, 0);
                 }

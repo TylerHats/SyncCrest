@@ -50,6 +50,9 @@ struct ServerGuiState {
     HFONT uiFont = nullptr;
     HFONT boldFont = nullptr;
     DialogTheme theme;
+    UINT msgShutdown = 0;
+    UINT msgOpenSettings = 0;
+    UINT msgTaskbarCreated = 0;
 };
 
 ServerGuiState g_srv;
@@ -220,6 +223,14 @@ LRESULT CALLBACK ServerCfgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 ApplyDialogDarkTheme(hwnd, g_srv.theme);
             }
             return 0;
+        case WM_NOTIFY: {
+            LRESULT hdrRes = 0;
+            if (HandleListViewHeaderCustomDraw(GetDlgItem(hwnd, IDC_SRV_LV_SHARES), lParam,
+                                               g_srv.theme, hdrRes)) {
+                return hdrRes;
+            }
+            break;
+        }
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             if (id == IDC_SRV_BTN_ADD_SHARE) {
@@ -358,11 +369,45 @@ void OpenServerConfigWindow() {
         nullptr, nullptr, inst, nullptr);
 }
 
+void AddServerTrayIcon(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd;
+    nid.uID = SRV_TRAY_ID;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_SRV_TRAY;
+    nid.hIcon = g_srv.trayIcon;
+    wcscpy_s(nid.szTip, L"SyncCrest Server (click to configure)");
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
 LRESULT CALLBACK ServerTrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg != 0 && msg == g_srv.msgShutdown) {
+        if (g_srv.cfgHwnd && IsWindow(g_srv.cfgHwnd)) {
+            DestroyWindow(g_srv.cfgHwnd);
+            g_srv.cfgHwnd = nullptr;
+        }
+        DestroyWindow(hwnd);
+        PostQuitMessage(0);
+        return 0;
+    }
+    if (msg != 0 && msg == g_srv.msgOpenSettings) {
+        OpenServerConfigWindow();
+        return 0;
+    }
+    if (msg != 0 && msg == g_srv.msgTaskbarCreated) {
+        AddServerTrayIcon(hwnd);
+        return 0;
+    }
     if (msg == WM_APP_SRV_TRAY) {
         if (LOWORD(lParam) == WM_LBUTTONDBLCLK || LOWORD(lParam) == WM_LBUTTONUP) {
             OpenServerConfigWindow();
         } else if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
+            RefreshDarkModeMenuThemes();
+            AllowDarkModeForWindowSafe(hwnd, IsSystemAppsDarkTheme());
             POINT pt{};
             GetCursorPos(&pt);
             HMENU m = CreatePopupMenu();
@@ -408,35 +453,51 @@ LRESULT CALLBACK ServerTrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 }  // namespace
 
 int RunServerGuiApp(HINSTANCE hInstance) {
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\SyncCrest_ServerGui");
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        UINT openMsg = RegisterWindowMessageW(APP_SETTINGS_MSG_NAME);
+        HWND existing = FindWindowW(L"SyncCrest_ServerTrayHidden", nullptr);
+        if (existing && openMsg) {
+            PostMessageW(existing, openMsg, 0, 0);
+        }
+        CloseHandle(mutex);
+        return 0;
+    }
+
+    g_srv.msgShutdown = RegisterWindowMessageW(APP_SHUTDOWN_MSG_NAME);
+    g_srv.msgOpenSettings = RegisterWindowMessageW(APP_SETTINGS_MSG_NAME);
+    g_srv.msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = ServerTrayWndProc;
     wc.hInstance = hInstance;
     wc.lpszClassName = L"SyncCrest_ServerTrayHidden";
-    if (!RegisterClassExW(&wc)) return 1;
+    if (!RegisterClassExW(&wc)) {
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
 
     g_srv.trayHwnd = CreateWindowExW(0, wc.lpszClassName, L"SyncCrest Server",
                                      0, 0, 0, 0, 0, nullptr, nullptr, hInstance, nullptr);
-    if (!g_srv.trayHwnd) return 1;
+    if (!g_srv.trayHwnd) {
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
 
-    NOTIFYICONDATAW nid{};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = g_srv.trayHwnd;
-    nid.uID = SRV_TRAY_ID;
-    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    nid.uCallbackMessage = WM_APP_SRV_TRAY;
     g_srv.trayIcon = static_cast<HICON>(LoadImageW(
         hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
-    nid.hIcon = g_srv.trayIcon;
-    wcscpy_s(nid.szTip, L"SyncCrest Server (click to configure)");
-    Shell_NotifyIconW(NIM_ADD, &nid);
+    AddServerTrayIcon(g_srv.trayHwnd);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    DestroyWindow(g_srv.trayHwnd);
+    if (g_srv.trayHwnd && IsWindow(g_srv.trayHwnd)) {
+        DestroyWindow(g_srv.trayHwnd);
+    }
+    if (mutex) CloseHandle(mutex);
     return 0;
 }
 

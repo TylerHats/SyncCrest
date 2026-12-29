@@ -35,10 +35,12 @@ struct UninstState {
     bool silent = false;
     bool purgeSettings = false;
     bool resetCscPolicy = false;
+    bool uninstalling = false;
     bool finished = false;
     UINT dpi = 96;
     HFONT titleFont = nullptr;
     HFONT uiFont = nullptr;
+    HICON dialogIcon = nullptr;
     DialogTheme theme;
 };
 
@@ -181,6 +183,9 @@ bool PerformUninstall(bool purgeSettings, bool resetCscPolicy) {
 
     DeleteRegistryValue(HKEY_LOCAL_MACHINE, REG_RUN_KEY, REG_RUN_VALUE, KEY_WOW64_64KEY);
     DeleteRegistryValue(HKEY_CURRENT_USER, REG_RUN_KEY, REG_RUN_VALUE, 0);
+    DeleteRegistryValue(HKEY_CURRENT_USER,
+                        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+                        REG_RUN_VALUE, 0);
 
     RemoveStartMenuShortcuts();
 
@@ -189,6 +194,22 @@ bool PerformUninstall(bool purgeSettings, bool resetCscPolicy) {
     if (purgeSettings) {
         DeleteRegistryTreeSafe(HKEY_CURRENT_USER, REG_SETTINGS_KEY, 0);
         DeleteRegistryTreeSafe(HKEY_LOCAL_MACHINE, REG_SETTINGS_KEY, KEY_WOW64_64KEY);
+
+        PWSTR localApp = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localApp)) && localApp) {
+            std::wstring scDir = std::wstring(localApp) + L"\\SyncCrest";
+            DeleteFileW((scDir + L"\\sync_pairs.json").c_str());
+            DeleteFileW((scDir + L"\\rollback_manifest.json").c_str());
+            RemoveDirectoryW(scDir.c_str());
+            CoTaskMemFree(localApp);
+        }
+        PWSTR progData = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &progData)) && progData) {
+            std::wstring srvDir = std::wstring(progData) + L"\\SyncCrest";
+            DeleteFileW((srvDir + L"\\server_config.json").c_str());
+            RemoveDirectoryW(srvDir.c_str());
+            CoTaskMemFree(progData);
+        }
     }
 
     if (resetCscPolicy) {
@@ -233,6 +254,7 @@ LRESULT CALLBACK UninstWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                                            inst, nullptr);
             HICON ico = static_cast<HICON>(LoadImageW(
                 inst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, S(32, d), S(32, d), LR_DEFAULTCOLOR));
+            g_u.dialogIcon = ico;
             SendMessageW(iconCtl, STM_SETICON, reinterpret_cast<WPARAM>(ico), 0);
 
             HWND title = CreateWindowExW(0, L"STATIC",
@@ -323,12 +345,15 @@ LRESULT CALLBACK UninstWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             if (id == IDC_BTN_CANCEL || id == IDCANCEL) {
-                DestroyWindow(hwnd);
+                if (!g_u.uninstalling) {
+                    DestroyWindow(hwnd);
+                }
                 return 0;
             }
-            if (id == IDC_BTN_UNINSTALL) {
+            if (id == IDC_BTN_UNINSTALL && !g_u.uninstalling) {
                 bool purge = (IsDlgButtonChecked(hwnd, IDC_CHK_PURGE) == BST_CHECKED);
                 bool resetCsc = (IsDlgButtonChecked(hwnd, IDC_CHK_RESET_CSC) == BST_CHECKED);
+                g_u.uninstalling = true;
                 EnableWindow(GetDlgItem(hwnd, IDC_BTN_UNINSTALL), FALSE);
                 EnableWindow(GetDlgItem(hwnd, IDC_BTN_CANCEL), FALSE);
                 SetDlgItemTextW(hwnd, IDC_LBL_STATUS,
@@ -336,6 +361,7 @@ LRESULT CALLBACK UninstWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 UpdateWindow(hwnd);
 
                 PerformUninstall(purge, resetCsc);
+                g_u.uninstalling = false;
                 g_u.finished = true;
 
                 MessageBoxW(hwnd,
@@ -347,7 +373,16 @@ LRESULT CALLBACK UninstWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             break;
         }
 
+        case WM_CLOSE:
+            if (g_u.uninstalling) return 0;
+            DestroyWindow(hwnd);
+            return 0;
+
         case WM_DESTROY:
+            if (g_u.dialogIcon) {
+                DestroyIcon(g_u.dialogIcon);
+                g_u.dialogIcon = nullptr;
+            }
             if (g_u.titleFont) DeleteObject(g_u.titleFont);
             if (g_u.uiFont) DeleteObject(g_u.uiFont);
             PostQuitMessage(0);
@@ -382,11 +417,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     HardenProcessDllSearchPath();
     InitDarkModeMenuSupport();
+    HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     ParseArgs(g_u.silent, g_u.purgeSettings, g_u.resetCscPolicy);
 
     if (g_u.silent) {
         PerformUninstall(g_u.purgeSettings, g_u.resetCscPolicy);
         ScheduleSelfDeleteNow();
+        if (SUCCEEDED(comHr)) CoUninitialize();
         return 0;
     }
 
@@ -407,6 +444,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     wc.hIconSm = static_cast<HICON>(LoadImageW(
         hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
     if (!RegisterClassExW(&wc)) {
+        if (SUCCEEDED(comHr)) CoUninitialize();
         return 1;
     }
 
@@ -427,6 +465,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
                                 x, y, ww, wh, nullptr, nullptr, hInstance, nullptr);
     if (!hwnd) {
+        if (SUCCEEDED(comHr)) CoUninitialize();
         return 1;
     }
 
@@ -443,5 +482,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         ScheduleSelfDeleteNow();
     }
 
+    if (SUCCEEDED(comHr)) CoUninitialize();
     return 0;
 }
