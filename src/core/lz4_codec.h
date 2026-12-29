@@ -49,7 +49,7 @@ inline bool Lz4CompressBlock(const uint8_t *src, size_t srcSize, std::vector<uin
     if (srcSize == 0) {
         return true;
     }
-    if (!src) {
+    if (!src || srcSize > 0x7FFFFFFFu) {
         return false;
     }
     out.reserve(srcSize + srcSize / 255 + 16);
@@ -64,8 +64,8 @@ inline bool Lz4CompressBlock(const uint8_t *src, size_t srcSize, std::vector<uin
         return true;
     }
 
-    std::vector<uint32_t> table(detail_lz4::kHashSize, 0u);
-    std::vector<uint8_t> tableValid(detail_lz4::kHashSize, 0u);
+    thread_local std::vector<uint32_t> table(detail_lz4::kHashSize, 0xFFFFFFFFu);
+    std::fill(table.begin(), table.end(), 0xFFFFFFFFu);
 
     const uint8_t *ip = src;
     const uint8_t *anchor = src;
@@ -76,12 +76,10 @@ inline bool Lz4CompressBlock(const uint8_t *src, size_t srcSize, std::vector<uin
     while (ip <= mflimit) {
         uint32_t h = detail_lz4::Hash4(detail_lz4::ReadU32(ip));
         uint32_t refOff = table[h];
-        bool valid = (tableValid[h] != 0);
         uint32_t curOff = static_cast<uint32_t>(ip - src);
         table[h] = curOff;
-        tableValid[h] = 1;
 
-        if (!valid || curOff - refOff > detail_lz4::kMaxDistance || curOff == refOff) {
+        if (refOff == 0xFFFFFFFFu || curOff - refOff > detail_lz4::kMaxDistance || curOff == refOff) {
             ++ip;
             continue;
         }

@@ -148,7 +148,7 @@ std::string HandlePipeCommand(const std::string &line, bool callerIsAdmin) {
         AdminSettings adm = LoadAdminSettings();
         g_operatingMode = adm.operatingMode;
         g_tbClient.UpdateConfig(adm.turnBuckleEnabled, adm.turnBucklePipeName);
-        if (adm.operatingMode == MODE_SERVER) {
+        if (adm.operatingMode == synccrest::MODE_SERVER) {
             server::ServerConfig sc = server::LoadServerConfig();
             if (g_syncServer.IsRunning()) {
                 g_syncServer.ReloadConfig(sc);
@@ -181,6 +181,74 @@ std::string HandlePipeCommand(const std::string &line, bool callerIsAdmin) {
         resp["error"] = "unknown_cmd";
     }
     return core::SerializeJson(resp, false) + "\n";
+}
+
+bool OverlappedPipeRead(HANDLE pipe, void *buf, DWORD len, DWORD &outRead,
+                        HANDLE stopEvt, DWORD timeoutMs) {
+    outRead = 0;
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return false;
+    BOOL ok = ReadFile(pipe, buf, len, &outRead, &ov);
+    if (!ok) {
+        if (GetLastError() == ERROR_IO_PENDING) {
+            HANDLE waits[2] = {ov.hEvent, stopEvt};
+            DWORD w = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
+            if (w != WAIT_OBJECT_0) {
+                CancelIo(pipe);
+                DWORD dummy = 0;
+                GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                CloseHandle(ov.hEvent);
+                return false;
+            }
+            if (!GetOverlappedResult(pipe, &ov, &outRead, FALSE)) {
+                CloseHandle(ov.hEvent);
+                return false;
+            }
+        } else {
+            CloseHandle(ov.hEvent);
+            return false;
+        }
+    }
+    CloseHandle(ov.hEvent);
+    return outRead > 0;
+}
+
+bool OverlappedPipeWrite(HANDLE pipe, const void *buf, DWORD len,
+                         HANDLE stopEvt, DWORD timeoutMs) {
+    DWORD sent = 0;
+    const auto *p = static_cast<const BYTE *>(buf);
+    while (sent < len) {
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ov.hEvent) return false;
+        DWORD wr = 0;
+        BOOL ok = WriteFile(pipe, p + sent, len - sent, &wr, &ov);
+        if (!ok) {
+            if (GetLastError() == ERROR_IO_PENDING) {
+                HANDLE waits[2] = {ov.hEvent, stopEvt};
+                DWORD w = WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
+                if (w != WAIT_OBJECT_0) {
+                    CancelIo(pipe);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                    CloseHandle(ov.hEvent);
+                    return false;
+                }
+                if (!GetOverlappedResult(pipe, &ov, &wr, FALSE)) {
+                    CloseHandle(ov.hEvent);
+                    return false;
+                }
+            } else {
+                CloseHandle(ov.hEvent);
+                return false;
+            }
+        }
+        CloseHandle(ov.hEvent);
+        if (wr == 0) return false;
+        sent += wr;
+    }
+    return true;
 }
 
 DWORD WINAPI PipeServerThreadProc(LPVOID /*param*/) {
@@ -217,6 +285,8 @@ DWORD WINAPI PipeServerThreadProc(LPVOID /*param*/) {
                 DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
                 if (w != WAIT_OBJECT_0) {
                     CancelIo(pipe);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(pipe, &ov, &dummy, TRUE);
                     CloseHandle(ov.hEvent);
                     CloseHandle(pipe);
                     break;
@@ -232,7 +302,7 @@ DWORD WINAPI PipeServerThreadProc(LPVOID /*param*/) {
         std::string req;
         char buf[4096]{};
         DWORD rd = 0;
-        while (ReadFile(pipe, buf, sizeof(buf), &rd, nullptr) && rd > 0) {
+        while (OverlappedPipeRead(pipe, buf, sizeof(buf), rd, g_stopEvent, 3000)) {
             req.append(buf, rd);
             if (req.find('\n') != std::string::npos || req.size() > 65536u) {
                 break;
@@ -243,9 +313,8 @@ DWORD WINAPI PipeServerThreadProc(LPVOID /*param*/) {
         if (!req.empty()) {
             bool callerAdmin = IsPipeClientAdmin(pipe);
             std::string reply = HandlePipeCommand(req, callerAdmin);
-            DWORD wr = 0;
-            WriteFile(pipe, reply.data(), static_cast<DWORD>(reply.size()), &wr, nullptr);
-            FlushFileBuffers(pipe);
+            OverlappedPipeWrite(pipe, reply.data(), static_cast<DWORD>(reply.size()),
+                                g_stopEvent, 3000);
         }
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
@@ -352,9 +421,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
                 synccrest::g_latestTb = tb;
                 LeaveCriticalSection(&synccrest::g_stateCs);
             });
+        if (adm.operatingMode == synccrest::MODE_SERVER) {
+            std::string srvErr;
+            synccrest::g_syncServer.Start(synccrest::server::LoadServerConfig(), srvErr);
+        }
         synccrest::g_pipeThread =
             CreateThread(nullptr, 0, synccrest::PipeServerThreadProc, nullptr, 0, nullptr);
         WaitForSingleObject(synccrest::g_stopEvent, INFINITE);
+        synccrest::g_syncServer.Stop();
         synccrest::g_tbClient.Stop();
         if (synccrest::g_pipeThread) {
             WaitForSingleObject(synccrest::g_pipeThread, 3000);

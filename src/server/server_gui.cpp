@@ -38,12 +38,14 @@ enum SrvCtrlIds : int {
     IDC_SRV_BTN_GEN_TOKEN = 6108,
     IDC_SRV_ED_LAST_TOKEN = 6109,
     IDC_SRV_BTN_SAVE = 6110,
-    IDC_SRV_BTN_CLOSE = 6111
+    IDC_SRV_BTN_CLOSE = 6111,
+    IDC_SRV_BTN_TOGGLE_IDX = 6112
 };
 
 struct ServerGuiState {
     HWND trayHwnd = nullptr;
     HWND cfgHwnd = nullptr;
+    HICON trayIcon = nullptr;
     ServerConfig cfg;
     HFONT uiFont = nullptr;
     HFONT boldFont = nullptr;
@@ -133,10 +135,13 @@ LRESULT CALLBACK ServerCfgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             HWND bDel = CreateWindowExW(0, L"BUTTON", L"Remove", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                         S(144), S(174), S(90), S(28), hwnd,
                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SRV_BTN_DEL_SHARE)), inst, nullptr);
+            HWND bTogIdx = CreateWindowExW(0, L"BUTTON", L"Toggle Indexing", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                           S(242), S(174), S(124), S(28), hwnd,
+                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SRV_BTN_TOGGLE_IDX)), inst, nullptr);
             HWND bIdx = CreateWindowExW(0, L"BUTTON", L"Re-index All", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                                         S(502), S(174), S(120), S(28), hwnd,
                                         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SRV_BTN_REINDEX)), inst, nullptr);
-            apply(bAdd, g_srv.uiFont); apply(bDel, g_srv.uiFont); apply(bIdx, g_srv.uiFont);
+            apply(bAdd, g_srv.uiFont); apply(bDel, g_srv.uiFont); apply(bTogIdx, g_srv.uiFont); apply(bIdx, g_srv.uiFont);
 
             HWND secGrp = CreateWindowExW(0, L"BUTTON", L"Security, Auth && Network",
                                         WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
@@ -209,6 +214,12 @@ LRESULT CALLBACK ServerCfgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                                     reinterpret_cast<HWND>(lParam), g_srv.theme, r)) return r;
             break;
         }
+        case WM_SETTINGCHANGE:
+            if (lParam && _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
+                RefreshDarkModeMenuThemes();
+                ApplyDialogDarkTheme(hwnd, g_srv.theme);
+            }
+            return 0;
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             if (id == IDC_SRV_BTN_ADD_SHARE) {
@@ -223,8 +234,18 @@ LRESULT CALLBACK ServerCfgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                         std::wstring wp = path;
                         size_t sl = wp.find_last_of(L"\\/");
                         std::wstring base = (sl == std::wstring::npos) ? wp : wp.substr(sl + 1);
+                        int nextNum = 1;
+                        std::string candId;
+                        while (true) {
+                            candId = "share_" + std::to_string(nextNum++);
+                            bool taken = false;
+                            for (const auto &ex : g_srv.cfg.shares) {
+                                if (ex.id == candId) { taken = true; break; }
+                            }
+                            if (!taken) break;
+                        }
                         ServerShareConfig sc;
-                        sc.id = "share_" + std::to_string(g_srv.cfg.shares.size() + 1);
+                        sc.id = candId;
                         sc.name = WToUtf8(base);
                         sc.localPath = wp;
                         sc.indexingEnabled = true;
@@ -232,6 +253,16 @@ LRESULT CALLBACK ServerCfgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                         PopulateSharesLv(hwnd);
                     }
                     CoTaskMemFree(pidl);
+                }
+                return 0;
+            }
+            if (id == IDC_SRV_BTN_TOGGLE_IDX) {
+                HWND lv = GetDlgItem(hwnd, IDC_SRV_LV_SHARES);
+                int sel = lv ? ListView_GetNextItem(lv, -1, LVNI_SELECTED) : -1;
+                if (sel >= 0 && static_cast<size_t>(sel) < g_srv.cfg.shares.size()) {
+                    g_srv.cfg.shares[static_cast<size_t>(sel)].indexingEnabled =
+                        !g_srv.cfg.shares[static_cast<size_t>(sel)].indexingEnabled;
+                    PopulateSharesLv(hwnd);
                 }
                 return 0;
             }
@@ -245,7 +276,7 @@ LRESULT CALLBACK ServerCfgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 return 0;
             }
             if (id == IDC_SRV_BTN_GEN_TOKEN) {
-                std::string plain = CreateServerToken(g_srv.cfg, "GUI Token", "*");
+                std::string plain = CreateServerToken(g_srv.cfg, "GUI Token", "user");
                 SetDlgItemTextW(hwnd, IDC_SRV_ED_LAST_TOKEN, Utf8ToW(plain).c_str());
                 return 0;
             }
@@ -253,7 +284,10 @@ LRESULT CALLBACK ServerCfgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 core::JsonValue req = core::JsonValue::MakeObject();
                 req["cmd"] = "trigger_reindex";
                 core::JsonValue resp;
-                SendSvcIpcRequest(req, resp);
+                if (!SendSvcIpcRequest(req, resp) || !resp.GetBool("ok", false)) {
+                    MessageBoxW(hwnd, L"Unable to trigger re-index. Run elevated as Administrator.",
+                                L"SyncCrest Server", MB_ICONWARNING | MB_OK);
+                }
                 return 0;
             }
             if (id == IDC_SRV_BTN_SAVE) {
@@ -262,11 +296,18 @@ LRESULT CALLBACK ServerCfgWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                 int p = static_cast<int>(GetDlgItemInt(hwnd, IDC_SRV_ED_PORT, nullptr, FALSE));
                 if (p >= 1 && p <= 65535) g_srv.cfg.listenPort = p;
                 g_srv.cfg.compressionEnabled = (IsDlgButtonChecked(hwnd, IDC_SRV_CHK_COMPRESS) == BST_CHECKED);
-                SaveServerConfig(g_srv.cfg);
+                if (!SaveServerConfig(g_srv.cfg)) {
+                    MessageBoxW(hwnd, L"Failed to save server_config.json. Run SyncCrest Server GUI as Administrator.",
+                                L"SyncCrest Server", MB_ICONERROR | MB_OK);
+                    return 0;
+                }
                 core::JsonValue req = core::JsonValue::MakeObject();
                 req["cmd"] = "reload_server_config";
                 core::JsonValue resp;
-                SendSvcIpcRequest(req, resp);
+                if (!SendSvcIpcRequest(req, resp) || !resp.GetBool("ok", false)) {
+                    MessageBoxW(hwnd, L"Configuration saved, but reloading SyncCrestSvc failed (access denied or service stopped).",
+                                L"SyncCrest Server", MB_ICONWARNING | MB_OK);
+                }
                 return 0;
             }
             if (id == IDC_SRV_BTN_CLOSE) {
@@ -355,6 +396,10 @@ LRESULT CALLBACK ServerTrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         nid.hWnd = hwnd;
         nid.uID = SRV_TRAY_ID;
         Shell_NotifyIconW(NIM_DELETE, &nid);
+        if (g_srv.trayIcon) {
+            DestroyIcon(g_srv.trayIcon);
+            g_srv.trayIcon = nullptr;
+        }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -380,8 +425,9 @@ int RunServerGuiApp(HINSTANCE hInstance) {
     nid.uID = SRV_TRAY_ID;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_APP_SRV_TRAY;
-    nid.hIcon = static_cast<HICON>(LoadImageW(
+    g_srv.trayIcon = static_cast<HICON>(LoadImageW(
         hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    nid.hIcon = g_srv.trayIcon;
     wcscpy_s(nid.szTip, L"SyncCrest Server (click to configure)");
     Shell_NotifyIconW(NIM_ADD, &nid);
 

@@ -523,6 +523,18 @@ static void TestLz4Codec() {
     assert(comp.empty());
     assert(Lz4DecompressBlock(nullptr, 0, 0, decomp));
 
+    // Incompressible pseudo-random buffer roundtrip (16 KB)
+    std::vector<uint8_t> randBuf(16384);
+    uint32_t rng = 0x12345678u;
+    for (auto &b : randBuf) {
+        rng = rng * 1664525u + 1013904223u;
+        b = static_cast<uint8_t>(rng >> 24);
+    }
+    assert(Lz4CompressBlock(randBuf.data(), randBuf.size(), comp));
+    assert(!ShouldSendCompressed(randBuf.size(), comp.size()));
+    assert(Lz4DecompressBlock(comp.data(), comp.size(), randBuf.size(), decomp));
+    assert(decomp == randBuf);
+
     // Skip-compression heuristics
     assert(ShouldSkipCompression("archive.ZIP"));
     assert(ShouldSkipCompression("video.mp4"));
@@ -600,7 +612,7 @@ static void TestProtocolFraming() {
     assert(outJ.GetString("shareId") == "home");
     assert(outJ.GetInt("cursor") == 12345);
 
-    // Path traversal checks
+    // Path traversal & NTFS reserved device name checks
     assert(IsSafeRelativePath("Documents/report.docx"));
     assert(IsSafeRelativePath("sub\\file.txt"));
     assert(!IsSafeRelativePath(""));
@@ -609,6 +621,15 @@ static void TestProtocolFraming() {
     assert(!IsSafeRelativePath("/etc/passwd"));
     assert(!IsSafeRelativePath("C:foo"));
     assert(!IsSafeRelativePath("a\\b:ads"));
+    assert(!IsSafeRelativePath("CON"));
+    assert(!IsSafeRelativePath("dir/nul.txt"));
+    assert(!IsSafeRelativePath("COM1"));
+    assert(!IsSafeRelativePath("lpt9.log"));
+    assert(!IsSafeRelativePath("folder/badname."));
+    assert(!IsSafeRelativePath("folder/badname "));
+    assert(!IsSafeRelativePath("a/b*c.txt"));
+    assert(!IsSafeRelativePath("a/b?c.txt"));
+    assert(!IsSafeRelativePath(std::string("a\x01b.txt", 7)));
 }
 
 static void TestTurnBuckleProtocol() {

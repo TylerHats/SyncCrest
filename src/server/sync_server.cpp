@@ -161,9 +161,16 @@ void SyncServer::Stop() {
 }
 
 void SyncServer::ReloadConfig(const ServerConfig &cfg) {
+    int oldPort = 0;
     EnterCriticalSection(&cs_);
+    oldPort = cfg_.listenPort;
     cfg_ = cfg;
     LeaveCriticalSection(&cs_);
+    if (running_.load() && oldPort != cfg.listenPort) {
+        std::string err;
+        Start(cfg, err);
+        return;
+    }
     indexer_.Start(cfg.shares, nullptr);
 }
 
@@ -189,6 +196,10 @@ DWORD WINAPI SyncServer::AcceptThreadProc(LPVOID param) {
         if (clientSock == INVALID_SOCKET) {
             if (!self->running_.load()) break;
             Sleep(50);
+            continue;
+        }
+        if (self->connectedClients_.load() >= 128) {
+            closesocket(clientSock);
             continue;
         }
         auto *ctx = new ClientCtx{self, clientSock};
@@ -218,7 +229,7 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
     TlsSocket tls;
     std::string tlsErr;
     if (!tls.AcceptServer(sock, cert_, tlsErr)) {
-        closesocket(sock);
+        // AcceptServer already calls Close() which closes sock on failure.
         return;
     }
 
@@ -253,15 +264,17 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
         }
     };
 
-    auto runImpersonated = [&](auto &&fn) {
-        bool imp = false;
-        if (authedViaSspi && hasSspiCtx) {
-            imp = (ImpersonateSecurityContext(&sspiCtx) == SEC_E_OK);
+    auto runImpersonated = [&](auto &&fn) -> bool {
+        if (authedViaSspi) {
+            if (!hasSspiCtx || ImpersonateSecurityContext(&sspiCtx) != SEC_E_OK) {
+                return false;
+            }
+            fn();
+            RevertSecurityContext(&sspiCtx);
+            return true;
         }
         fn();
-        if (imp) {
-            RevertSecurityContext(&sspiCtx);
-        }
+        return true;
     };
 
     core::WireFrame f;
@@ -443,9 +456,14 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
             }
             uint64_t curSeq = 0;
             std::vector<IndexEntry> entries;
-            runImpersonated([&]() {
-                entries = indexer_.GetDeltaSince(sc, root, sinceSeq, curSeq);
-            });
+            if (!runImpersonated([&]() {
+                    entries = indexer_.GetDeltaSince(sc, root, sinceSeq, curSeq);
+                })) {
+                core::JsonValue err = core::JsonValue::MakeObject();
+                err["error"] = "impersonation_failed";
+                sendJson(core::FrameType::OpAck, f.header.streamId, err, core::FLAG_ERROR);
+                continue;
+            }
             core::JsonValue resp = core::JsonValue::MakeObject();
             resp["share_id"] = shareId;
             resp["cursor"] = curSeq;
@@ -483,7 +501,7 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
             HANDLE h = INVALID_HANDLE_VALUE;
             std::vector<uint8_t> buf(core::kChunkMetaSize + length);
             DWORD rd = 0;
-            runImpersonated([&]() {
+            bool impOk = runImpersonated([&]() {
                 h = CreateFileW(full.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (h != INVALID_HANDLE_VALUE) {
@@ -494,9 +512,9 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
                     CloseHandle(h);
                 }
             });
-            if (h == INVALID_HANDLE_VALUE) {
+            if (!impOk || h == INVALID_HANDLE_VALUE) {
                 core::JsonValue err = core::JsonValue::MakeObject();
-                err["error"] = "open_failed";
+                err["error"] = impOk ? "open_failed" : "impersonation_failed";
                 sendJson(core::FrameType::OpAck, f.header.streamId, err, core::FLAG_ERROR);
                 continue;
             }
@@ -531,9 +549,15 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
             }
             std::wstring finalPath = JoinSharePathSafe(root, relPath);
             if (finalPath.empty()) continue;
+            if (activeUploads.size() >= 32) {
+                core::JsonValue err = core::JsonValue::MakeObject();
+                err["error"] = "too_many_uploads";
+                sendJson(core::FrameType::UploadAck, f.header.streamId, err, core::FLAG_ERROR);
+                continue;
+            }
             std::wstring tmpPath = finalPath + L".sc2tmp";
             bool created = false;
-            runImpersonated([&]() {
+            bool impOk = runImpersonated([&]() {
                 EnsureParentDirs(finalPath);
                 HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
                                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -542,14 +566,14 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
                     created = true;
                 }
             });
-            if (created) {
+            if (impOk && created) {
                 activeUploads[f.header.streamId] = ActiveUpload{tmpPath, finalPath, shareId, relPath, false};
                 core::JsonValue ack = core::JsonValue::MakeObject();
                 ack["ok"] = true;
                 sendJson(core::FrameType::UploadAck, f.header.streamId, ack);
             } else {
                 core::JsonValue err = core::JsonValue::MakeObject();
-                err["error"] = "access_denied";
+                err["error"] = impOk ? "access_denied" : "impersonation_failed";
                 sendJson(core::FrameType::UploadAck, f.header.streamId, err, core::FLAG_ERROR);
             }
             continue;
@@ -575,19 +599,21 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
                 it->second.corrupt = true;
                 continue;
             }
-            runImpersonated([&]() {
-                HANDLE h = CreateFileW(it->second.tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (h != INVALID_HANDLE_VALUE) {
-                    LARGE_INTEGER li{};
-                    li.QuadPart = static_cast<LONGLONG>(meta.offset);
-                    SetFilePointerEx(h, li, nullptr, FILE_BEGIN);
-                    DWORD wr = 0;
-                    WriteFile(h, raw.data() + core::kChunkMetaSize,
-                              static_cast<DWORD>(dataLen), &wr, nullptr);
-                    CloseHandle(h);
-                }
-            });
+            if (!runImpersonated([&]() {
+                    HANDLE h = CreateFileW(it->second.tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (h != INVALID_HANDLE_VALUE) {
+                        LARGE_INTEGER li{};
+                        li.QuadPart = static_cast<LONGLONG>(meta.offset);
+                        SetFilePointerEx(h, li, nullptr, FILE_BEGIN);
+                        DWORD wr = 0;
+                        WriteFile(h, raw.data() + core::kChunkMetaSize,
+                                  static_cast<DWORD>(dataLen), &wr, nullptr);
+                        CloseHandle(h);
+                    }
+                })) {
+                it->second.corrupt = true;
+            }
             continue;
         }
 
@@ -674,7 +700,7 @@ void SyncServer::HandleClientSocket(SOCKET sock) {
     }
 
     for (const auto &kv : activeUploads) {
-        DeleteFileW(kv.second.tmpPath.c_str());
+        runImpersonated([&]() { DeleteFileW(kv.second.tmpPath.c_str()); });
     }
     cleanupSspi();
 }

@@ -20,11 +20,28 @@
 
 namespace synccrest {
 
+namespace {
+
+BCRYPT_ALG_HANDLE GetCachedSha256Alg() {
+    static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
+    static BCRYPT_ALG_HANDLE s_alg = nullptr;
+    InitOnceExecuteOnce(
+        &s_once,
+        [](PINIT_ONCE, PVOID, PVOID *) -> BOOL {
+            if (BCryptOpenAlgorithmProvider(&s_alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) {
+                s_alg = nullptr;
+            }
+            return TRUE;
+        },
+        nullptr, nullptr);
+    return s_alg;
+}
+
+}  // namespace
+
 bool ComputeSha256Bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) {
-        return false;
-    }
+    BCRYPT_ALG_HANDLE alg = GetCachedSha256Alg();
+    if (!alg) return false;
     BCRYPT_HASH_HANDLE hash = nullptr;
     bool ok = false;
     if (BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
@@ -34,7 +51,6 @@ bool ComputeSha256Bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
         }
         BCryptDestroyHash(hash);
     }
-    BCryptCloseAlgorithmProvider(alg, 0);
     return ok;
 }
 
@@ -70,11 +86,10 @@ bool ComputeFileSha256Hex(const std::wstring &filePath, std::string &outHex) {
                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
 
-    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_ALG_HANDLE alg = GetCachedSha256Alg();
     BCRYPT_HASH_HANDLE hash = nullptr;
     bool ok = false;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
-        BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
+    if (alg && BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0) {
         std::vector<uint8_t> buf(262144u);
         DWORD rd = 0;
         bool readOk = true;
@@ -91,7 +106,6 @@ bool ComputeFileSha256Hex(const std::wstring &filePath, std::string &outHex) {
         }
     }
     if (hash) BCryptDestroyHash(hash);
-    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
     CloseHandle(h);
     return ok;
 }
@@ -304,7 +318,9 @@ bool TlsSocket::ConnectClient(const std::wstring &host, int port,
         return false;
     }
     BOOL nodelay = TRUE;
+    BOOL keepalive = TRUE;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&nodelay), sizeof(nodelay));
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char *>(&keepalive), sizeof(keepalive));
     sock_ = s;
 
     if (!PerformClientHandshake(host, expectedFingerprint, outPeerFingerprint, outError)) {
@@ -364,6 +380,10 @@ bool TlsSocket::PerformClientHandshake(const std::wstring &host,
                 return false;
             }
             inBuf.insert(inBuf.end(), tmp, tmp + n);
+            if (inBuf.size() > 262144u) {
+                outError = "TLS handshake buffer exceeded limit";
+                return false;
+            }
         }
 
         SecBuffer inSec[2];
@@ -430,7 +450,12 @@ bool TlsSocket::AcceptServer(SOCKET sock, PCCERT_CONTEXT serverCert, std::string
         return false;
     }
     BOOL nodelay = TRUE;
+    BOOL keepalive = TRUE;
+    DWORD srvTv = 60000;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&nodelay), sizeof(nodelay));
+    setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char *>(&keepalive), sizeof(keepalive));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&srvTv), sizeof(srvTv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&srvTv), sizeof(srvTv));
     sock_ = sock;
 
     SCHANNEL_CRED sc{};
@@ -476,6 +501,10 @@ bool TlsSocket::PerformServerHandshake(std::string &outError) {
                 return false;
             }
             inBuf.insert(inBuf.end(), tmp, tmp + n);
+            if (inBuf.size() > 262144u) {
+                outError = "Server TLS handshake buffer exceeded limit";
+                return false;
+            }
         }
 
         SecBuffer inSec[2];
@@ -614,6 +643,9 @@ bool TlsSocket::RecvRaw(uint8_t *buf, size_t maxLen, size_t &outRead) {
             return false;
         }
         encBuf_.insert(encBuf_.end(), tmp, tmp + n);
+        if (encBuf_.size() > 1048576u) {
+            return false;
+        }
     }
 }
 

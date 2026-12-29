@@ -129,6 +129,8 @@ bool TurnBuckleClient::WriteAll(HANDLE pipe, const std::string &data) const {
                 DWORD w = WaitForMultipleObjects(2, waitH, FALSE, 2000);
                 if (w != WAIT_OBJECT_0) {
                     CancelIo(pipe);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(pipe, &ov, &dummy, TRUE);
                     CloseHandle(ov.hEvent);
                     return false;
                 }
@@ -147,8 +149,9 @@ bool TurnBuckleClient::WriteAll(HANDLE pipe, const std::string &data) const {
     return true;
 }
 
-bool TurnBuckleClient::ReadLine(HANDLE pipe, std::string &carry, std::string &outLine,
-                                DWORD waitMs) const {
+TurnBuckleClient::ReadLineStatus TurnBuckleClient::ReadLine(HANDLE pipe, std::string &carry,
+                                                             std::string &outLine,
+                                                             DWORD waitMs) const {
     outLine.clear();
     auto popLine = [&]() -> bool {
         size_t nl = carry.find('\n');
@@ -158,22 +161,22 @@ bool TurnBuckleClient::ReadLine(HANDLE pipe, std::string &carry, std::string &ou
         carry.erase(0, nl + 1);
         return true;
     };
-    if (popLine()) return true;
+    if (popLine()) return ReadLineStatus::Ok;
 
     ULONGLONG start = GetTickCount64();
     while (true) {
         if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) {
-            return false;
+            return ReadLineStatus::Disconnected;
         }
         ULONGLONG elapsed = GetTickCount64() - start;
         if (elapsed >= waitMs) {
-            return false;
+            return ReadLineStatus::Timeout;
         }
         DWORD rem = static_cast<DWORD>(waitMs - elapsed);
 
         OVERLAPPED ov{};
         ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!ov.hEvent) return false;
+        if (!ov.hEvent) return ReadLineStatus::Disconnected;
 
         char buf[4096]{};
         DWORD readBytes = 0;
@@ -185,29 +188,32 @@ bool TurnBuckleClient::ReadLine(HANDLE pipe, std::string &carry, std::string &ou
                 DWORD w = WaitForMultipleObjects(3, waitH, FALSE, rem);
                 if (w != WAIT_OBJECT_0) {
                     CancelIo(pipe);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(pipe, &ov, &dummy, TRUE);
                     CloseHandle(ov.hEvent);
-                    return false;
+                    return (w == WAIT_TIMEOUT) ? ReadLineStatus::Timeout
+                                                 : ReadLineStatus::Disconnected;
                 }
                 if (!GetOverlappedResult(pipe, &ov, &readBytes, FALSE)) {
                     CloseHandle(ov.hEvent);
-                    return false;
+                    return ReadLineStatus::Disconnected;
                 }
             } else {
                 CloseHandle(ov.hEvent);
-                return false;
+                return ReadLineStatus::Disconnected;
             }
         }
         CloseHandle(ov.hEvent);
         if (readBytes == 0) {
-            return false;
+            return ReadLineStatus::Disconnected;
         }
         carry.append(buf, readBytes);
         if (carry.size() > 262144u) {
             // Hostile/runaway line guard.
             carry.clear();
-            return false;
+            return ReadLineStatus::Disconnected;
         }
-        if (popLine()) return true;
+        if (popLine()) return ReadLineStatus::Ok;
     }
 }
 
@@ -283,7 +289,7 @@ void TurnBuckleClient::RunWorkerLoop() {
 
         core::TurnBuckleSnapshot snap;
         snap.state = core::TurnBuckleState::Disconnected;
-        if (ReadLine(pipe, carry, line, 3000)) {
+        if (ReadLine(pipe, carry, line, 3000) == ReadLineStatus::Ok) {
             core::TbParsedMessage msg;
             if (core::ParseTbMessageLine(line, msg) && msg.kind == core::TbMsgKind::HelloOk) {
                 core::ApplyTbStatusFields(msg.raw, snap);
@@ -305,7 +311,8 @@ void TurnBuckleClient::RunWorkerLoop() {
                 break;
             }
 
-            if (ReadLine(pipe, carry, line, 5000)) {
+            ReadLineStatus rs = ReadLine(pipe, carry, line, 5000);
+            if (rs == ReadLineStatus::Ok) {
                 core::TbParsedMessage msg;
                 if (core::ParseTbMessageLine(line, msg)) {
                     if (msg.kind == core::TbMsgKind::Status ||
@@ -314,6 +321,8 @@ void TurnBuckleClient::RunWorkerLoop() {
                         SetSnapshot(snap, true);
                     }
                 }
+            } else if (rs == ReadLineStatus::Disconnected) {
+                break;
             } else {
                 // Periodically ping to keep connection lively and detect silent drop.
                 if (GetTickCount64() - lastPingTick >= 20000ULL) {
@@ -359,14 +368,19 @@ core::TurnBuckleTargetStatus TurnBuckleClient::QueryTargetReachability(
         return res;
     }
 
+    std::string appVer = WideToUtf8Local(APP_VERSION_STR);
+    std::string hello = core::BuildTbHelloRequest(9000, "SyncCrest", appVer);
     std::string req = core::BuildTbCheckTargetRequest(9001, host, port);
     std::string carry;
     std::string line;
-    if (WriteAll(pipe, req)) {
+    if (WriteAll(pipe, hello) &&
+        ReadLine(pipe, carry, line, timeoutMs) == ReadLineStatus::Ok &&
+        WriteAll(pipe, req)) {
         ULONGLONG start = GetTickCount64();
         while (GetTickCount64() - start < timeoutMs) {
             DWORD rem = timeoutMs - static_cast<DWORD>(GetTickCount64() - start);
-            if (!ReadLine(pipe, carry, line, rem)) break;
+            ReadLineStatus rs = ReadLine(pipe, carry, line, rem);
+            if (rs != ReadLineStatus::Ok) break;
             core::TbParsedMessage msg;
             if (core::ParseTbMessageLine(line, msg) &&
                 msg.kind == core::TbMsgKind::TargetStatus &&

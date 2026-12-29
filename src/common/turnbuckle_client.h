@@ -27,11 +27,17 @@ public:
                                                          DWORD timeoutMs = 1500) const;
 
 private:
+    enum class ReadLineStatus {
+        Ok = 0,
+        Timeout,
+        Disconnected
+    };
+
     static DWORD WINAPI WorkerThreadProc(LPVOID param);
     void RunWorkerLoop();
     void SetSnapshot(const core::TurnBuckleSnapshot &snap, bool notify);
     bool WriteAll(HANDLE pipe, const std::string &data) const;
-    bool ReadLine(HANDLE pipe, std::string &carry, std::string &outLine, DWORD waitMs) const;
+    ReadLineStatus ReadLine(HANDLE pipe, std::string &carry, std::string &outLine, DWORD waitMs) const;
 
     mutable CRITICAL_SECTION cs_{};
     bool enabled_ = true;

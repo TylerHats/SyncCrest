@@ -145,6 +145,12 @@ inline WireFrame BuildFrame(FrameType type, uint32_t streamId,
     f.header.streamId = streamId;
     f.header.flags = baseFlags;
 
+    if (rawLen > kMaxFramePayload) {
+        f.header.flags |= FLAG_ERROR;
+        f.header.payloadLen = 0;
+        return f;
+    }
+
     if (tryCompress && rawData && rawLen >= 64) {
         std::vector<uint8_t> comp;
         if (Lz4CompressBlock(rawData, rawLen, comp) && ShouldSendCompressed(rawLen, comp.size() + 4)) {
@@ -236,20 +242,44 @@ inline std::vector<uint8_t> SerializeWireFrame(const WireFrame &f) {
 }
 
 // Security check for client-supplied relative paths (cross-platform).
-// Rejects empty paths, leading slashes, drive letters, "..", NUL, and ':' ADS.
+// Rejects empty paths, leading slashes, drive letters, "..", ".", control chars,
+// illegal NTFS chars, trailing dots/spaces, and Windows reserved device names.
 inline bool IsSafeRelativePath(const std::string &relPath) {
     if (relPath.empty()) return false;
     if (relPath[0] == '/' || relPath[0] == '\\') return false;
     for (char c : relPath) {
-        if (c == '\0' || c == ':') return false;
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20u || c == ':' || c == '<' || c == '>' || c == '"' ||
+            c == '|' || c == '?' || c == '*') {
+            return false;
+        }
     }
-    // Check each path segment for ".." or "."
+    auto isReservedDevice = [](const std::string &seg) -> bool {
+        size_t dot = seg.find('.');
+        std::string base = (dot == std::string::npos) ? seg : seg.substr(0, dot);
+        for (char &ch : base) {
+            if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+        }
+        if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL") return true;
+        if (base.size() == 4 &&
+            (base.compare(0, 3, "COM") == 0 || base.compare(0, 3, "LPT") == 0) &&
+            base[3] >= '1' && base[3] <= '9') {
+            return true;
+        }
+        return false;
+    };
     size_t i = 0;
     while (i < relPath.size()) {
         size_t sep = relPath.find_first_of("/\\", i);
         size_t end = (sep == std::string::npos) ? relPath.size() : sep;
         std::string seg = relPath.substr(i, end - i);
         if (seg == ".." || seg == "." || seg.empty()) {
+            return false;
+        }
+        if (seg.back() == '.' || seg.back() == ' ') {
+            return false;
+        }
+        if (isReservedDevice(seg)) {
             return false;
         }
         if (sep == std::string::npos) break;
