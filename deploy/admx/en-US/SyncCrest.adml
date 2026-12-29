@@ -49,6 +49,13 @@
       <string id="ConflictKeepLocal">Keep Local Copy</string>
       <string id="ConflictKeepRemote">Keep Server Copy</string>
       <string id="ConflictKeepAll">Keep Both (Rename Copy)</string>
+      <string id="POL_OperatingMode">Operating Mode (v2.0)</string>
+      <string id="POL_OperatingMode_Help">Selects the machine-wide SyncCrest operating mode: Standard Client (CSC), Enhanced Client, or SyncCrest Server.</string>
+      <string id="ModeCSC">Standard Client (Windows Offline Files / CSC)</string>
+      <string id="ModeEnhanced">Enhanced Client (SyncCrest Server + Cloud Placeholders)</string>
+      <string id="ModeServer">SyncCrest Server</string>
+      <string id="POL_EnhancedServer">Enhanced Client Server, Compression &amp; TurnBuckle</string>
+      <string id="POL_EnhancedServer_Help">Configures the Enhanced Client server host/port, LZ4 wire compression, and TurnBuckle VPN/zTNA IPC integration.</string>
     </stringTable>
     <presentationTable>
       <presentation id="POL_DisplayMode">
@@ -83,6 +90,17 @@
         <checkBox refId="ELEM_UseSyncCenterForManualSync" defaultChecked="true">Route Sync Now through Windows Sync Center</checkBox>
         <checkBox refId="ELEM_ShutdownGuard" defaultChecked="true">Block/warn before shutdown when uploads are pending</checkBox>
         <checkBox refId="ELEM_ShowNotifications" defaultChecked="true">Show tray notifications</checkBox>
+      </presentation>
+      <presentation id="POL_OperatingMode">
+        <dropdownList refId="ELEM_OperatingMode" defaultItem="0">Operating mode:</dropdownList>
+      </presentation>
+      <presentation id="POL_EnhancedServer">
+        <textBox refId="ELEM_ServerHost">
+          <label>SyncCrest Server Host:</label>
+        </textBox>
+        <decimalTextBox refId="ELEM_ServerPort" defaultValue="9443">Server port (1-65535):</decimalTextBox>
+        <checkBox refId="ELEM_CompressionEnabled" defaultChecked="true">Enable LZ4 wire compression</checkBox>
+        <checkBox refId="ELEM_TurnBuckleEnabled" defaultChecked="true">Enable TurnBuckle VPN/zTNA IPC integration</checkBox>
       </presentation>
       <presentation id="POL_ConflictPolicy">
         <dropdownList refId="ELEM_ConflictPolicy" defaultItem="0">Conflict policy:</dropdownList>

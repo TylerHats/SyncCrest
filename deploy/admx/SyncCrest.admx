@@ -173,6 +173,51 @@
       </elements>
     </policy>
 
+    <policy name="POL_OperatingMode"
+            class="Machine"
+            displayName="$(string.POL_OperatingMode)"
+            explainText="$(string.POL_OperatingMode_Help)"
+            presentation="$(presentation.POL_OperatingMode)"
+            key="Software\Policies\SyncCrest">
+      <parentCategory ref="CAT_SyncCrest" />
+      <supportedOn ref="windows:SUPPORTED_WindowsVista" />
+      <elements>
+        <enum id="ELEM_OperatingMode" valueName="OperatingMode" required="true">
+          <item displayName="$(string.ModeCSC)">
+            <value><decimal value="0" /></value>
+          </item>
+          <item displayName="$(string.ModeEnhanced)">
+            <value><decimal value="1" /></value>
+          </item>
+          <item displayName="$(string.ModeServer)">
+            <value><decimal value="2" /></value>
+          </item>
+        </enum>
+      </elements>
+    </policy>
+
+    <policy name="POL_EnhancedServer"
+            class="Machine"
+            displayName="$(string.POL_EnhancedServer)"
+            explainText="$(string.POL_EnhancedServer_Help)"
+            presentation="$(presentation.POL_EnhancedServer)"
+            key="Software\Policies\SyncCrest">
+      <parentCategory ref="CAT_SyncCrest" />
+      <supportedOn ref="windows:SUPPORTED_WindowsVista" />
+      <elements>
+        <text id="ELEM_ServerHost" valueName="ServerHost" />
+        <decimal id="ELEM_ServerPort" valueName="ServerPort" minValue="1" maxValue="65535" />
+        <boolean id="ELEM_CompressionEnabled" valueName="CompressionEnabled">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+        <boolean id="ELEM_TurnBuckleEnabled" valueName="TurnBuckleEnabled">
+          <trueValue><decimal value="1" /></trueValue>
+          <falseValue><decimal value="0" /></falseValue>
+        </boolean>
+      </elements>
+    </policy>
+
     <policy name="POL_ConflictPolicy"
             class="Both"
             displayName="$(string.POL_ConflictPolicy)"
