@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
-APP_VERSION="1.4.1"
+APP_VERSION="2.0.0"
 SETUP_EXE="SyncCrest-Setup-${APP_VERSION}.exe"
 
 BUILD_DIR="$ROOT_DIR/build"
@@ -82,6 +82,7 @@ echo "=== [4/7] Building SyncCrest.exe and Uninstall.exe ==="
   src/app/details_dialog.cpp \
   src/app/activity_dialog.cpp \
   src/app/update_checker.cpp \
+  src/common/turnbuckle_client.cpp \
   "$BUILD_DIR/app_res.o" \
   "${COMMON_LDFLAGS[@]}" \
   -lgdiplus -lole32 -loleaut32 -lwbemuuid -luuid -lcomctl32 -lcomdlg32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -liphlpapi -lwinhttp -ldwmapi -luxtheme \

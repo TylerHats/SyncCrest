@@ -3,8 +3,15 @@
 #include <iostream>
 
 #include "../src/app/sync_logic.h"
+#include "../src/core/json_lite.h"
+#include "../src/core/lz4_codec.h"
+#include "../src/core/pin_dedup.h"
+#include "../src/core/protocol.h"
+#include "../src/core/tunnel_tuner.h"
+#include "../src/core/turnbuckle_protocol.h"
 
 using namespace synccrest;
+using namespace synccrest::core;
 
 static void TestPathHelpers() {
     assert(NormalizeUncPath(L"  //100.64.0.1/RedirectedFolders/alice/  ") ==
@@ -459,6 +466,182 @@ static void TestCatchingUpCountsAndProgressRate() {
     assert(h1.etaSeconds > 3.9 && h1.etaSeconds < 4.1);
 }
 
+static void TestJsonLite() {
+    std::string raw = R"({"ok":true,"n":42,"neg":-7,"pi":3.14,"s":"hello \"world\"\n\u0041","arr":[1,2,{"k":"v"}]})";
+    JsonValue v;
+    std::string err;
+    assert(ParseJson(raw, v, &err));
+    assert(v.IsObject());
+    assert(v.GetBool("ok") == true);
+    assert(v.GetInt("n") == 42);
+    assert(v.GetInt("neg") == -7);
+    assert(std::fabs(v.GetDouble("pi") - 3.14) < 1e-6);
+    assert(v.GetString("s") == "hello \"world\"\nA");
+    const JsonValue *arr = v.Get("arr");
+    assert(arr && arr->IsArray() && arr->arrayVal.size() == 3);
+    assert(arr->arrayVal[2].GetString("k") == "v");
+
+    std::string ser = SerializeJson(v, false);
+    JsonValue roundtrip;
+    assert(ParseJson(ser, roundtrip));
+    assert(roundtrip.GetInt("n") == 42);
+    assert(roundtrip.GetString("s") == "hello \"world\"\nA");
+
+    // Deep nesting guard
+    std::string deep(200, '[');
+    deep.append(200, ']');
+    JsonValue bad;
+    assert(!ParseJson(deep, bad, &err));
+    // Trailing garbage rejected
+    assert(!ParseJson("{\"a\":1} garbage", bad));
+}
+
+static void TestLz4Codec() {
+    std::string text;
+    for (int i = 0; i < 200; ++i) {
+        text += "SyncCrest high-speed delta stream line ";
+        text += std::to_string(i % 7);
+        text += "\n";
+    }
+    std::vector<uint8_t> comp, decomp;
+    assert(Lz4CompressBlock(reinterpret_cast<const uint8_t *>(text.data()), text.size(), comp));
+    assert(ShouldSendCompressed(text.size(), comp.size()));
+    assert(comp.size() < text.size() / 2);
+    assert(Lz4DecompressBlock(comp.data(), comp.size(), text.size(), decomp));
+    assert(decomp.size() == text.size());
+    assert(std::memcmp(decomp.data(), text.data(), text.size()) == 0);
+
+    // Tiny buffer roundtrip
+    const char *tiny = "abc";
+    assert(Lz4CompressBlock(reinterpret_cast<const uint8_t *>(tiny), 3, comp));
+    assert(!ShouldSendCompressed(3, comp.size()));
+    assert(Lz4DecompressBlock(comp.data(), comp.size(), 3, decomp));
+    assert(decomp.size() == 3 && std::memcmp(decomp.data(), tiny, 3) == 0);
+
+    // Empty buffer
+    assert(Lz4CompressBlock(nullptr, 0, comp));
+    assert(comp.empty());
+    assert(Lz4DecompressBlock(nullptr, 0, 0, decomp));
+
+    // Skip-compression heuristics
+    assert(ShouldSkipCompression("archive.ZIP"));
+    assert(ShouldSkipCompression("video.mp4"));
+    assert(ShouldSkipCompression("report.docx"));
+    assert(!ShouldSkipCompression("notes.txt"));
+    assert(!ShouldSkipCompression("data.csv"));
+}
+
+static void TestTunnelTuner() {
+    // Relayed / metered
+    TunnelMetrics relay{120.0, 2.0 * 1024 * 1024, true, true, true, 0.0};
+    TunnelProfile pr = ComputeTunnelProfile(relay);
+    assert(pr.chunkSizeBytes == 256u * 1024u);
+    assert(pr.maxConcurrentStreams == 3u);
+    assert(pr.enableCompression == true);
+
+    // High-latency VPN
+    TunnelMetrics hiVpn{85.0, 10.0 * 1024 * 1024, true, false, false, 0.0};
+    TunnelProfile ph = ComputeTunnelProfile(hiVpn);
+    assert(ph.chunkSizeBytes == 512u * 1024u);
+    assert(ph.maxConcurrentStreams == 8u);
+    assert(ph.enableCompression == true);
+
+    // Fast LAN
+    TunnelMetrics lan{1.5, 120.0 * 1024 * 1024, false, false, false, 0.0};
+    TunnelProfile pl = ComputeTunnelProfile(lan);
+    assert(pl.chunkSizeBytes == 4u * 1024u * 1024u);
+    assert(pl.maxConcurrentStreams == 8u);
+    assert(pl.enableCompression == false);
+
+    // Manual override with clamping
+    TunnelManualOverrides ov{TunnelTuningMode::Manual, 99999, 99, false};
+    TunnelProfile pm = ComputeTunnelProfile(relay, ov);
+    assert(pm.chunkSizeBytes == 8192u * 1024u);
+    assert(pm.maxConcurrentStreams == 16u);
+    assert(pm.enableCompression == false);
+}
+
+static void TestPinDedup() {
+    std::vector<std::wstring> pins = {
+        L"C:\\Users\\alex\\SyncCrest\\Documents\\Work\\Report.docx",
+        L"C:/Users/alex/SyncCrest/Documents/",
+        L"C:\\Users\\alex\\SyncCrest\\Documents2\\Keep.txt",
+        L"c:\\users\\alex\\synccrest\\documents\\sub",
+        L"C:\\Users\\alex\\SyncCrest\\Pictures\\Trip"
+    };
+    auto dedup = DeduplicatePinnedPaths(pins);
+    assert(dedup.size() == 3);
+    assert(dedup[0] == L"C:\\Users\\alex\\SyncCrest\\Documents");
+    assert(dedup[1] == L"C:\\Users\\alex\\SyncCrest\\Pictures\\Trip");
+    assert(dedup[2] == L"C:\\Users\\alex\\SyncCrest\\Documents2\\Keep.txt");
+}
+
+static void TestProtocolFraming() {
+    JsonValue j = JsonValue::MakeObject();
+    j["shareId"] = "home";
+    j["cursor"] = static_cast<int64_t>(12345);
+    std::string big(1024, 'A');
+    j["pad"] = big;
+
+    WireFrame f = BuildJsonFrame(FrameType::TreeDelta, 77, j, FLAG_END_STREAM, true);
+    assert((f.header.flags & FLAG_LZ4) != 0);
+    assert((f.header.flags & FLAG_END_STREAM) != 0);
+
+    std::vector<uint8_t> bytes = SerializeWireFrame(f);
+    assert(bytes.size() == kFrameHeaderSize + f.payload.size());
+    FrameHeader decodedHdr;
+    assert(DecodeFrameHeader(bytes.data(), decodedHdr));
+    assert(decodedHdr.type == FrameType::TreeDelta);
+    assert(decodedHdr.streamId == 77u);
+    assert(decodedHdr.payloadLen == f.payload.size());
+
+    JsonValue outJ;
+    assert(DecodeJsonFrame(f, outJ));
+    assert(outJ.GetString("shareId") == "home");
+    assert(outJ.GetInt("cursor") == 12345);
+
+    // Path traversal checks
+    assert(IsSafeRelativePath("Documents/report.docx"));
+    assert(IsSafeRelativePath("sub\\file.txt"));
+    assert(!IsSafeRelativePath(""));
+    assert(!IsSafeRelativePath("../secret"));
+    assert(!IsSafeRelativePath("a/../../b"));
+    assert(!IsSafeRelativePath("/etc/passwd"));
+    assert(!IsSafeRelativePath("C:foo"));
+    assert(!IsSafeRelativePath("a\\b:ads"));
+}
+
+static void TestTurnBuckleProtocol() {
+    std::string hello = BuildTbHelloRequest(1, "SyncCrest", "2.0.0");
+    assert(!hello.empty() && hello.back() == '\n');
+    JsonValue hj;
+    assert(ParseJson(hello.substr(0, hello.size() - 1), hj));
+    assert(hj.GetString("type") == "hello");
+    assert(hj.GetInt("protocol_version") == 1);
+
+    std::string eventLine =
+        R"({"type":"event","event":"state_changed","state":"connected","profile_name":"Corp","transport_mode":"relay","rtt_ms":95.2,"is_metered":true,"routes":["10.0.0.0/8","100.64.0.0/10"]})";
+    TbParsedMessage msg;
+    assert(ParseTbMessageLine(eventLine, msg));
+    assert(msg.kind == TbMsgKind::Event);
+    assert(msg.eventName == "state_changed");
+
+    TurnBuckleSnapshot snap;
+    ApplyTbStatusFields(msg.raw, snap);
+    assert(snap.IsConnected());
+    assert(snap.IsRelayed());
+    assert(snap.isMetered);
+    assert(snap.profileName == "Corp");
+    assert(snap.routes.size() == 2);
+
+    std::string targetLine =
+        R"({"id":5,"type":"target_status","host":"fileserver","port":9443,"routed":true,"reachable":true,"rtt_ms":24.0,"reason":""})";
+    assert(ParseTbMessageLine(targetLine, msg));
+    assert(msg.kind == TbMsgKind::TargetStatus);
+    TurnBuckleTargetStatus ts = ParseTbTargetStatus(msg.raw);
+    assert(ts.routedByTunnel && ts.reachable && ts.port == 9443);
+}
+
 int main() {
     TestPathHelpers();
     TestCscDisabledAndNoShares();
@@ -474,6 +657,12 @@ int main() {
     TestRttAndSyncErrorFormatting();
     TestSemVerAndReleaseParsing();
     TestDurationAndActivityFormatting();
-    std::cout << "All sync_logic unit tests passed!" << std::endl;
+    TestJsonLite();
+    TestLz4Codec();
+    TestTunnelTuner();
+    TestPinDedup();
+    TestProtocolFraming();
+    TestTurnBuckleProtocol();
+    std::cout << "All sync_logic & core unit tests passed!" << std::endl;
     return 0;
 }
