@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/WinGet-TylerHats.SyncCrest-0078D4?style=flat-square&labelColor=11161F&logo=windows" alt="WinGet TylerHats.SyncCrest" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-38BDF8?style=flat-square&labelColor=11161F&logo=windows" alt="Windows 10/11 x64" />
     <img src="https://img.shields.io/badge/Native-C%2B%2B17%20%7C%20Win32%20%7C%20CfApi%20%7C%20Schannel-818CF8?style=flat-square&labelColor=11161F" alt="Native C++17" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-F59E0B?style=flat-square&labelColor=11161F" alt="License GPL-3.0" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-F59E0B?style=flat-square&labelColor=11161F" alt="License GPL-3.0-or-later" /></a>
   </p>
 </div>
 
@@ -89,7 +89,9 @@ Requires `x86_64-w64-mingw32-g++`, `x86_64-w64-mingw32-windres`, host `g++`, Pyt
 
 ## License
 
-Released under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE).
+Copyright (C) 2026 Tyler Hatfield.
+
+Released under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE).
 
 ---
 

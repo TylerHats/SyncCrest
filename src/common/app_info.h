@@ -13,7 +13,7 @@ constexpr int APP_VERSION_MINOR = 0;
 constexpr int APP_VERSION_PATCH = 0;
 constexpr wchar_t APP_PUBLISHER[] = L"TylerHats";
 constexpr wchar_t APP_REPO_URL[] = L"https://github.com/TylerHats/SyncCrest";
-constexpr wchar_t APP_LICENSE_STR[] = L"GNU GPL v3";
+constexpr wchar_t APP_LICENSE_STR[] = L"GNU GPL v3 or later (GPL-3.0-or-later)";
 
 constexpr wchar_t APP_EXE_NAME[] = L"SyncCrest.exe";
 constexpr wchar_t SVC_EXE_NAME[] = L"SyncCrestSvc.exe";
