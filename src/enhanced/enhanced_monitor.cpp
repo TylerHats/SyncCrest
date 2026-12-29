@@ -44,6 +44,8 @@ EnhancedSyncMonitor::EnhancedSyncMonitor() {
     stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     wakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     snapshot_.operatingMode = MODE_ENHANCED;
+    snapshot_.cscEnabled = true;
+    snapshot_.cscActive = true;
     snapshot_.state = SyncVisualState::OfflineWaiting;
     snapshot_.statusText = L"Connecting...";
 }
@@ -61,6 +63,8 @@ bool EnhancedSyncMonitor::Start(HWND notifyHwnd, const AppSettings &initialSetti
     notifyHwnd_ = notifyHwnd;
     settings_ = initialSettings;
     snapshot_.operatingMode = MODE_ENHANCED;
+    snapshot_.cscEnabled = true;
+    snapshot_.cscActive = true;
     UpdateTunnelProfileLocked();
     LeaveCriticalSection(&cs_);
 
@@ -102,10 +106,30 @@ void EnhancedSyncMonitor::Stop() {
 }
 
 void EnhancedSyncMonitor::UpdateSettings(const AppSettings &settings) {
+    bool rootChanged = false;
+    std::wstring newRoot;
     EnterCriticalSection(&cs_);
+    rootChanged = (_wcsicmp(settings.enhancedRootPath.c_str(), settings_.enhancedRootPath.c_str()) != 0);
     settings_ = settings;
+    newRoot = settings_.enhancedRootPath;
     UpdateTunnelProfileLocked();
     LeaveCriticalSection(&cs_);
+    if (rootChanged) {
+        cfApi_.SetRootPath(newRoot);
+        if (!newRoot.empty() && workerThread_) {
+            cfApi_.ConnectSyncRoot(
+                newRoot,
+                [this](const std::string &identityUtf8, uint64_t offset, uint64_t length,
+                       std::vector<uint8_t> &outData) -> bool {
+                    size_t nl = identityUtf8.find('\n');
+                    if (nl == std::string::npos || !client_.IsConnected()) return false;
+                    std::string shareId = identityUtf8.substr(0, nl);
+                    std::string relPath = identityUtf8.substr(nl + 1);
+                    return client_.FetchChunkBytes(shareId, relPath, offset,
+                                                   static_cast<uint32_t>(length), outData);
+                });
+        }
+    }
     if (wakeEvent_) SetEvent(wakeEvent_);
 }
 
@@ -119,8 +143,86 @@ void EnhancedSyncMonitor::TriggerTargetedUploadNow() {
     if (wakeEvent_) SetEvent(wakeEvent_);
 }
 
-void EnhancedSyncMonitor::ResolveConflicts(const std::vector<std::wstring> & /*paths*/, int /*policy*/) {
-    TriggerManualSync();
+void EnhancedSyncMonitor::ResolveConflicts(const std::vector<std::wstring> &paths, int policy) {
+    if (paths.empty()) return;
+    bool needUpload = false;
+    bool needRedownload = false;
+
+    for (const auto &path : paths) {
+        int effPolicy = policy;
+        int64_t remoteMs = 0;
+        EnterCriticalSection(&cs_);
+        auto mtIt = conflictRemoteMtime_.find(path);
+        if (mtIt != conflictRemoteMtime_.end()) {
+            remoteMs = mtIt->second;
+        }
+        LeaveCriticalSection(&cs_);
+
+        if (effPolicy == CONFLICT_KEEP_LATEST) {
+            int64_t localMs = 0;
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+                ULARGE_INTEGER uli{};
+                uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+                uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+                constexpr uint64_t kEpochDiff = 116444736000000000ULL;
+                if (uli.QuadPart >= kEpochDiff) {
+                    localMs = static_cast<int64_t>((uli.QuadPart - kEpochDiff) / 10000ULL);
+                }
+            }
+            effPolicy = (localMs >= remoteMs) ? CONFLICT_KEEP_LOCAL : CONFLICT_KEEP_REMOTE;
+        }
+
+        if (effPolicy == CONFLICT_KEEP_ALL) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            wchar_t stamp[32]{};
+            _snwprintf_s(stamp, ARRAYSIZE(stamp), _TRUNCATE,
+                         L"%04u%02u%02u-%02u%02u%02u",
+                         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+            size_t slash = path.find_last_of(L"\\/");
+            size_t dot = path.find_last_of(L'.');
+            std::wstring copyPath;
+            if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash)) {
+                copyPath = path.substr(0, dot) + L" (Conflict copy " + stamp + L")" + path.substr(dot);
+            } else {
+                copyPath = path + L" (Conflict copy " + stamp + L")";
+            }
+            CopyFileW(path.c_str(), copyPath.c_str(), FALSE);
+            effPolicy = CONFLICT_KEEP_REMOTE;
+        }
+
+        EnterCriticalSection(&cs_);
+        if (effPolicy == CONFLICT_KEEP_LOCAL) {
+            dirtyFiles_[path] = 0;
+            forceRedownload_.erase(path);
+            needUpload = true;
+        } else if (effPolicy == CONFLICT_KEEP_REMOTE) {
+            dirtyFiles_.erase(path);
+            forceRedownload_.insert(path);
+            needRedownload = true;
+        }
+        snapshot_.pendingItems.erase(
+            std::remove_if(snapshot_.pendingItems.begin(), snapshot_.pendingItems.end(),
+                           [&](const PendingFileItem &it) {
+                               return _wcsicmp(it.path.c_str(), path.c_str()) == 0;
+                           }),
+            snapshot_.pendingItems.end());
+        conflictRemoteMtime_.erase(path);
+        int remConf = 0;
+        for (const auto &it : snapshot_.pendingItems) {
+            if (it.kind == PendingItemKind::Conflict) ++remConf;
+        }
+        snapshot_.conflictCount = remConf;
+        snapshot_.hasConflicts = (remConf > 0);
+        snapshot_.totalPendingCount = static_cast<int>(snapshot_.pendingItems.size());
+        LeaveCriticalSection(&cs_);
+    }
+
+    if (needUpload) forceUploadNow_.store(true);
+    if (needRedownload) resetCursors_.store(true);
+    PostUiUpdate();
+    if (wakeEvent_) SetEvent(wakeEvent_);
 }
 
 void EnhancedSyncMonitor::SetPaused(bool paused) {
@@ -199,8 +301,8 @@ void EnhancedSyncMonitor::RecordActivityLocked(const std::wstring &trigger, DWOR
     e.durationMs = durationMs;
     e.errorCode = err;
     e.detail = detail;
-    activityLog_.insert(activityLog_.begin(), std::move(e));
-    if (activityLog_.size() > 100) activityLog_.resize(100);
+    activityLog_.push_back(std::move(e));
+    if (activityLog_.size() > 100) activityLog_.erase(activityLog_.begin());
 }
 
 SyncSnapshot EnhancedSyncMonitor::GetSnapshot() const {
@@ -278,6 +380,8 @@ void EnhancedSyncMonitor::RunWatchLoop() {
             DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
             if (w != WAIT_OBJECT_0) {
                 CancelIo(hDir);
+                DWORD dummy = 0;
+                GetOverlappedResult(hDir, &ov, &dummy, TRUE);
                 break;
             }
             if (!GetOverlappedResult(hDir, &ov, &bytes, FALSE) || bytes == 0) continue;
@@ -349,9 +453,13 @@ void EnhancedSyncMonitor::ProcessDirtyUploads(const AppSettings &cfg,
         if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) break;
         for (const auto &pair : cfg.folderPairs) {
             if (!pair.enabled || pair.remoteShareId.empty() || pair.localPath.empty()) continue;
-            if (localFile.size() <= pair.localPath.size()) continue;
-            if (_wcsnicmp(localFile.c_str(), pair.localPath.c_str(), pair.localPath.size()) != 0) continue;
-            std::wstring relW = localFile.substr(pair.localPath.size());
+            size_t plen = pair.localPath.size();
+            bool hasSlash = !pair.localPath.empty() &&
+                            (pair.localPath.back() == L'\\' || pair.localPath.back() == L'/');
+            if (localFile.size() <= plen) continue;
+            if (_wcsnicmp(localFile.c_str(), pair.localPath.c_str(), plen) != 0) continue;
+            if (!hasSlash && localFile[plen] != L'\\' && localFile[plen] != L'/') continue;
+            std::wstring relW = localFile.substr(plen);
             if (!relW.empty() && relW.front() == L'\\') relW.erase(relW.begin());
             for (wchar_t &c : relW) if (c == L'\\') c = L'/';
             std::string remoteRel = WToU8(relW);
@@ -460,6 +568,9 @@ void EnhancedSyncMonitor::RunLoop() {
 
         bool didManual = manualSyncRequested_.exchange(false);
         bool forceUp = forceUploadNow_.exchange(false);
+        if (resetCursors_.exchange(false)) {
+            cursors.clear();
+        }
         ProcessDirtyUploads(cfg, profile, forceUp);
         ULONGLONG tStart = GetTickCount64();
 
@@ -468,21 +579,32 @@ void EnhancedSyncMonitor::RunLoop() {
             if (!pair.enabled || pair.remoteShareId.empty() || pair.localPath.empty()) continue;
 
             std::string shareId = WToU8(pair.remoteShareId);
+            std::string subPrefix = WToU8(pair.remoteSubpath);
+            for (char &c : subPrefix) if (c == '\\') c = '/';
+            while (!subPrefix.empty() && subPrefix.back() == '/') subPrefix.pop_back();
+            std::string subPrefixSlash = subPrefix.empty() ? "" : (subPrefix + "/");
+            std::string cursorKey = pair.id.empty() ? (shareId + "\n" + subPrefix) : WToU8(pair.id);
+
             std::vector<RemoteDeltaEntry> entries;
-            uint64_t nextCursor = cursors[shareId];
-            if (!client_.GetTreeDelta(shareId, cursors[shareId], entries, nextCursor)) {
+            uint64_t nextCursor = cursors[cursorKey];
+            if (!client_.GetTreeDelta(shareId, cursors[cursorKey], entries, nextCursor)) {
                 client_.Disconnect();
                 break;
             }
-            cursors[shareId] = nextCursor;
+            cursors[cursorKey] = nextCursor;
 
             int totalPending = 0;
             uint64_t totalBytes = 0;
             for (const auto &e : entries) {
-                if (!e.isDir && !e.deleted) {
-                    ++totalPending;
-                    totalBytes += e.size;
+                if (e.deleted || e.isDir) continue;
+                if (!subPrefix.empty()) {
+                    if (e.relPath.size() <= subPrefixSlash.size() ||
+                        e.relPath.compare(0, subPrefixSlash.size(), subPrefixSlash) != 0) {
+                        continue;
+                    }
                 }
+                ++totalPending;
+                totalBytes += e.size;
             }
 
             if (totalPending > 0) {
@@ -500,11 +622,6 @@ void EnhancedSyncMonitor::RunLoop() {
             uint64_t remBytes = totalBytes;
             ULONGLONG rateStart = GetTickCount64();
             uint64_t xferTotal = 0;
-
-            std::string subPrefix = WToU8(pair.remoteSubpath);
-            for (char &c : subPrefix) if (c == '\\') c = '/';
-            while (!subPrefix.empty() && subPrefix.back() == '/') subPrefix.pop_back();
-            std::string subPrefixSlash = subPrefix.empty() ? "" : (subPrefix + "/");
 
             for (const auto &e : entries) {
                 if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) break;
@@ -530,10 +647,17 @@ void EnhancedSyncMonitor::RunLoop() {
                     continue;
                 }
 
+                bool forceRedl = false;
+                EnterCriticalSection(&cs_);
+                if (forceRedownload_.erase(fullLocal) > 0) {
+                    forceRedl = true;
+                }
+                LeaveCriticalSection(&cs_);
+
                 WIN32_FILE_ATTRIBUTE_DATA fad{};
                 bool exists = GetFileAttributesExW(fullLocal.c_str(), GetFileExInfoStandard, &fad) != FALSE;
-                bool shouldDownload = !exists;
-                if (exists && pair.hydrationPolicy == HYDRATE_KEEP_LOCAL) {
+                bool shouldDownload = forceRedl || !exists;
+                if (!forceRedl && exists && pair.hydrationPolicy == HYDRATE_KEEP_LOCAL) {
                     ULARGE_INTEGER uli{};
                     uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
                     uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
@@ -546,14 +670,30 @@ void EnhancedSyncMonitor::RunLoop() {
                         EnterCriticalSection(&cs_);
                         bool isDirty = (dirtyFiles_.find(fullLocal) != dirtyFiles_.end());
                         if (isDirty) {
-                            PendingFileItem ci;
-                            ci.path = fullLocal;
-                            ci.kind = PendingItemKind::Conflict;
-                            ci.bytes = static_cast<int64_t>(e.size);
-                            ci.detail = L"Modified Both";
-                            snapshot_.pendingItems.push_back(std::move(ci));
-                            snapshot_.conflictCount = static_cast<int>(snapshot_.pendingItems.size());
-                            snapshot_.hasConflicts = true;
+                            conflictRemoteMtime_[fullLocal] = e.mtimeUnixMs;
+                            bool already = false;
+                            for (const auto &it : snapshot_.pendingItems) {
+                                if (it.kind == PendingItemKind::Conflict &&
+                                    _wcsicmp(it.path.c_str(), fullLocal.c_str()) == 0) {
+                                    already = true;
+                                    break;
+                                }
+                            }
+                            if (!already) {
+                                PendingFileItem ci;
+                                ci.path = fullLocal;
+                                ci.kind = PendingItemKind::Conflict;
+                                ci.bytes = static_cast<int64_t>(e.size);
+                                ci.detail = L"Modified Both";
+                                snapshot_.pendingItems.push_back(std::move(ci));
+                            }
+                            int confCount = 0;
+                            for (const auto &it : snapshot_.pendingItems) {
+                                if (it.kind == PendingItemKind::Conflict) ++confCount;
+                            }
+                            snapshot_.conflictCount = confCount;
+                            snapshot_.hasConflicts = (confCount > 0);
+                            snapshot_.totalPendingCount = static_cast<int>(snapshot_.pendingItems.size());
                         }
                         LeaveCriticalSection(&cs_);
                         shouldDownload = !isDirty;
@@ -565,7 +705,7 @@ void EnhancedSyncMonitor::RunLoop() {
                     EnterCriticalSection(&cs_);
                     recentDownloads_[fullLocal] = GetTickCount64();
                     LeaveCriticalSection(&cs_);
-                    if (pair.hydrationPolicy == HYDRATE_ON_DEMAND && !exists) {
+                    if (pair.hydrationPolicy == HYDRATE_ON_DEMAND && !exists && !forceRedl) {
                         std::string identity = shareId + "\n" + e.relPath;
                         cfApi_.CreatePlaceholderFile(pair.localPath, relW, e.size,
                                                      e.mtimeUnixMs, false, identity);
@@ -583,7 +723,8 @@ void EnhancedSyncMonitor::RunLoop() {
                                 snapshot_.currentSyncFile = fullLocal;
                                 LeaveCriticalSection(&cs_);
                                 PostUiUpdate();
-                            });
+                            },
+                            e.mtimeUnixMs);
                     }
                     EnterCriticalSection(&cs_);
                     recentDownloads_[fullLocal] = GetTickCount64();
@@ -616,8 +757,21 @@ void EnhancedSyncMonitor::RunLoop() {
         snapshot_.rightFill = 1.0f;
         snapshot_.hasCompletedSync = true;
         GetLocalTime(&snapshot_.lastSyncTime);
-        snapshot_.state = SyncVisualState::Synced;
-        snapshot_.statusText = L"Synced";
+        if (snapshot_.conflictCount > 0) {
+            snapshot_.state = SyncVisualState::Conflict;
+            snapshot_.statusText = cfg.showCount
+                                       ? (L"Conflict (" + std::to_wstring(snapshot_.conflictCount) + L")")
+                                       : L"Sync Conflict";
+        } else if (!dirtyFiles_.empty()) {
+            snapshot_.state = SyncVisualState::Uploading;
+            snapshot_.dirtyCount = static_cast<int>(dirtyFiles_.size());
+            snapshot_.statusText = cfg.showCount
+                                       ? (L"Uploading (" + std::to_wstring(dirtyFiles_.size()) + L")")
+                                       : L"Uploading...";
+        } else {
+            snapshot_.state = SyncVisualState::Synced;
+            snapshot_.statusText = L"Synced";
+        }
         LeaveCriticalSection(&cs_);
         PostUiUpdate();
 

@@ -155,6 +155,9 @@ bool SetUserStartupEnabled(bool enabled, const std::wstring &exePathWithArgs = L
 
 AdminSettings LoadAdminSettings();
 bool SaveAdminSettings(const AdminSettings &s);
+bool SaveUserServerOverride(const std::wstring &host, int port,
+                            const std::wstring &tlsFingerprint,
+                            const std::wstring &authToken);
 
 AppSettings LoadSettings();
 bool SaveSettings(const AppSettings &s);

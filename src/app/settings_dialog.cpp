@@ -7,6 +7,7 @@
 #include <wchar.h>
 
 #include <algorithm>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -97,6 +98,29 @@ enum ControlIds : int {
     IDC_BTN_CANCEL = 1043
 };
 
+struct RttSharedState {
+    CRITICAL_SECTION cs{};
+    HANDLE stopEvent = nullptr;
+    HANDLE wakeEvent = nullptr;
+    HWND selfHwnd = nullptr;
+    std::wstring targetHost;
+    int targetPort = 445;
+    bool enhancedMode = false;
+    bool demoMode = false;
+    std::wstring latestRttText = L"Measuring...";
+
+    RttSharedState() {
+        InitializeCriticalSection(&cs);
+        stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    ~RttSharedState() {
+        if (stopEvent) CloseHandle(stopEvent);
+        if (wakeEvent) CloseHandle(wakeEvent);
+        DeleteCriticalSection(&cs);
+    }
+};
+
 struct DialogState {
     HWND ownerWidget = nullptr;
     HWND selfHwnd = nullptr;
@@ -114,14 +138,13 @@ struct DialogState {
     bool committed = false;
     DialogTheme theme;
 
-    // Live 2s SMB RTT background probe (CSC mode only, while Settings is open)
-    CRITICAL_SECTION rttCs{};
-    bool rttCsInit = false;
-    HANDLE rttStopEvent = nullptr;
-    HANDLE rttWakeEvent = nullptr;
+    // Last rendered list snapshots to avoid wiping selection on unchanged polls
+    std::wstring lastFoldersKey;
+    std::wstring lastPinnedKey;
+
+    // Live 2s RTT background probe (shared ownership prevents UAF on slow DNS exit)
+    std::shared_ptr<RttSharedState> rtt;
     HANDLE rttThread = nullptr;
-    std::wstring rttTargetHost;
-    std::wstring latestRttText = L"Measuring...";
 };
 
 int S(int logicalPx, UINT dpi) {
@@ -162,37 +185,57 @@ std::wstring ResolveRttTargetHost(const AppSettings &s,
 }
 
 DWORD WINAPI RttProbeThreadProc(LPVOID param) {
-    auto *st = reinterpret_cast<DialogState *>(param);
-    if (!st) return 0;
+    std::unique_ptr<std::shared_ptr<RttSharedState>> holder(
+        reinterpret_cast<std::shared_ptr<RttSharedState> *>(param));
+    if (!holder || !*holder) return 0;
+    std::shared_ptr<RttSharedState> rtt = *holder;
 
-    while (WaitForSingleObject(st->rttStopEvent, 0) != WAIT_OBJECT_0) {
+    while (WaitForSingleObject(rtt->stopEvent, 0) != WAIT_OBJECT_0) {
         std::wstring host;
+        int port = 445;
+        bool enhanced = false;
         bool demo = false;
-        EnterCriticalSection(&st->rttCs);
-        host = st->rttTargetHost;
-        demo = st->ctx.demoMode;
-        LeaveCriticalSection(&st->rttCs);
+        EnterCriticalSection(&rtt->cs);
+        host = rtt->targetHost;
+        port = rtt->targetPort;
+        enhanced = rtt->enhancedMode;
+        demo = rtt->demoMode;
+        LeaveCriticalSection(&rtt->cs);
 
         std::wstring text;
         if (demo) {
             text = FormatSmbRttStatus(host.empty() ? L"fileserver" : host, true, 42.0);
         } else if (host.empty()) {
             text = L"No server host configured or detected";
+        } else if (enhanced) {
+            double rttMs = 0.0;
+            bool ok = MeasureTcpPortRtt(host, port, 1100, rttMs);
+            wchar_t buf[256]{};
+            if (ok) {
+                _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
+                             L"%ls:%d \u2014 %.0f ms (TLS Server)", host.c_str(), port, rttMs);
+            } else {
+                _snwprintf_s(buf, ARRAYSIZE(buf), _TRUNCATE,
+                             L"%ls:%d \u2014 Unreachable", host.c_str(), port);
+            }
+            text = buf;
         } else {
             double rttMs = 0.0;
             bool ok = MeasureSmbPort445Rtt(host, 1100, rttMs);
             text = FormatSmbRttStatus(host, ok, rttMs);
         }
 
-        EnterCriticalSection(&st->rttCs);
-        st->latestRttText = text;
-        LeaveCriticalSection(&st->rttCs);
+        HWND notify = nullptr;
+        EnterCriticalSection(&rtt->cs);
+        rtt->latestRttText = text;
+        notify = rtt->selfHwnd;
+        LeaveCriticalSection(&rtt->cs);
 
-        if (st->selfHwnd && IsWindow(st->selfHwnd)) {
-            PostMessageW(st->selfHwnd, WM_APP_RTT_UPDATE, 0, 0);
+        if (notify && IsWindow(notify)) {
+            PostMessageW(notify, WM_APP_RTT_UPDATE, 0, 0);
         }
 
-        HANDLE waitHandles[2] = {st->rttStopEvent, st->rttWakeEvent};
+        HANDLE waitHandles[2] = {rtt->stopEvent, rtt->wakeEvent};
         DWORD w = WaitForMultipleObjects(2, waitHandles, FALSE, 2000);
         if (w == WAIT_OBJECT_0) break;
     }
@@ -200,20 +243,42 @@ DWORD WINAPI RttProbeThreadProc(LPVOID param) {
 }
 
 void RefreshRttTarget(DialogState *st) {
-    if (!st || !st->rttCsInit) return;
+    if (!st || !st->rtt) return;
+    bool enhanced = (st->workingSettings.admin.operatingMode == MODE_ENHANCED);
     std::wstring host = ResolveRttTargetHost(st->workingSettings, st->ctx.detectedHosts);
-    EnterCriticalSection(&st->rttCs);
-    bool changed = (host != st->rttTargetHost);
-    st->rttTargetHost = host;
-    LeaveCriticalSection(&st->rttCs);
-    if (changed && st->rttWakeEvent) {
-        SetEvent(st->rttWakeEvent);
+    int port = enhanced ? st->workingSettings.admin.serverPort : 445;
+    EnterCriticalSection(&st->rtt->cs);
+    bool changed = (host != st->rtt->targetHost || port != st->rtt->targetPort ||
+                    enhanced != st->rtt->enhancedMode);
+    st->rtt->targetHost = host;
+    st->rtt->targetPort = port;
+    st->rtt->enhancedMode = enhanced;
+    st->rtt->demoMode = st->ctx.demoMode;
+    LeaveCriticalSection(&st->rtt->cs);
+    if (changed && st->rtt->wakeEvent) {
+        SetEvent(st->rtt->wakeEvent);
     }
 }
 
-void PopulateFoldersList(HWND dlg, const DialogState *st) {
+void PopulateFoldersList(HWND dlg, DialogState *st, bool force = false) {
     HWND lv = GetDlgItem(dlg, IDC_LV_FOLDERS);
     if (!lv) return;
+
+    std::wstring key = (st->workingSettings.admin.operatingMode == MODE_ENHANCED) ? L"E:" : L"C:";
+    if (st->workingSettings.admin.operatingMode == MODE_ENHANCED) {
+        for (const auto &p : st->workingSettings.folderPairs) {
+            key += p.label + L"|" + p.remoteShareId + L"|" + p.localPath + L"|" +
+                   std::to_wstring(p.hydrationPolicy) + L"\n";
+        }
+    } else {
+        for (const auto &p : st->ctx.monitoredFolderPaths) {
+            key += p + L"\n";
+        }
+        key += L"#" + st->ctx.detectedSharesText;
+    }
+    if (!force && key == st->lastFoldersKey) return;
+    st->lastFoldersKey = key;
+
     ListView_DeleteAllItems(lv);
 
     int idx = 0;
@@ -238,7 +303,7 @@ void PopulateFoldersList(HWND dlg, const DialogState *st) {
             item.pszText = const_cast<LPWSTR>(L"(No folders configured)");
             ListView_InsertItem(lv, &item);
             ListView_SetItemText(lv, 0, 1, const_cast<LPWSTR>(L"Click \"Setup / Redirect Wizard...\" to add folders"));
-            ListView_SetItemText(lv, 0, 2, const_cast<LPWSTR>(L"—"));
+            ListView_SetItemText(lv, 0, 2, const_cast<LPWSTR>(L"\u2014"));
         }
     } else {
         const auto &paths = st->ctx.monitoredFolderPaths;
@@ -264,12 +329,20 @@ void PopulateFoldersList(HWND dlg, const DialogState *st) {
     }
 }
 
-void PopulatePinnedList(HWND dlg, const DialogState *st) {
+void PopulatePinnedList(HWND dlg, DialogState *st, bool force = false) {
     HWND lv = GetDlgItem(dlg, IDC_LV_PINNED);
     if (!lv) return;
-    ListView_DeleteAllItems(lv);
 
     std::vector<std::wstring> dedup = core::DeduplicatePinnedPaths(st->ctx.pinnedLocations);
+    std::wstring key;
+    for (const auto &p : dedup) {
+        key += p + L"\n";
+    }
+    if (!force && key == st->lastPinnedKey) return;
+    st->lastPinnedKey = key;
+
+    ListView_DeleteAllItems(lv);
+
     for (int i = 0; i < static_cast<int>(dedup.size()); ++i) {
         LVITEMW item{};
         item.mask = LVIF_TEXT;
@@ -352,7 +425,7 @@ void UpdateDependentControlStates(HWND dlg, const AppSettings &s) {
     EnableWindow(GetDlgItem(dlg, IDC_UD_DEBOUNCE_SEC), s.instantUploadOnEdit);
 }
 
-void PopulateControls(HWND dlg, const DialogState *st) {
+void PopulateControls(HWND dlg, DialogState *st) {
     const AppSettings &s = st->workingSettings;
     SendDlgItemMessageW(dlg, IDC_CB_DISPLAY_MODE, CB_SETCURSEL, s.displayMode, 0);
     SendDlgItemMessageW(dlg, IDC_CB_BG_STYLE, CB_SETCURSEL, s.bgStyle, 0);
@@ -674,7 +747,9 @@ void BuildControls(HWND dlg, DialogState *st) {
 
 void HandleSave(HWND dlg, DialogState *st, bool closeAfter) {
     ReadControls(dlg, st->workingSettings);
-    SaveSettings(st->workingSettings);
+    if (!st->ownerWidget || !IsWindow(st->ownerWidget)) {
+        SaveSettings(st->workingSettings);
+    }
     SetUserStartupEnabled(st->workingSettings.userStartupEnabled);
     st->originalSettings = st->workingSettings;
     st->committed = true;
@@ -699,10 +774,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
         case WM_CREATE: {
             if (!st) return -1;
-            InitializeCriticalSection(&st->rttCs);
-            st->rttCsInit = true;
-            st->rttStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            st->rttWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            st->rtt = std::make_shared<RttSharedState>();
+            st->rtt->selfHwnd = hwnd;
             CreateFonts(st);
             BuildControls(hwnd, st);
             PopulateControls(hwnd, st);
@@ -710,16 +783,18 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             ApplyDialogDarkTheme(hwnd, st->theme);
             st->initialized = true;
             RefreshRttTarget(st);
-            st->rttThread = CreateThread(nullptr, 0, RttProbeThreadProc, st, 0, nullptr);
+            auto *param = new std::shared_ptr<RttSharedState>(st->rtt);
+            st->rttThread = CreateThread(nullptr, 0, RttProbeThreadProc, param, 0, nullptr);
+            if (!st->rttThread) delete param;
             return 0;
         }
 
         case WM_APP_RTT_UPDATE: {
-            if (st && st->rttCsInit) {
+            if (st && st->rtt) {
                 std::wstring txt;
-                EnterCriticalSection(&st->rttCs);
-                txt = st->latestRttText;
-                LeaveCriticalSection(&st->rttCs);
+                EnterCriticalSection(&st->rtt->cs);
+                txt = st->rtt->latestRttText;
+                LeaveCriticalSection(&st->rtt->cs);
                 SetDlgItemTextW(hwnd, IDC_LBL_SMB_RTT, txt.c_str());
             }
             return 0;
@@ -749,6 +824,21 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (st && lParam &&
                 _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
                 ApplyDialogDarkTheme(hwnd, st->theme);
+            }
+            break;
+        }
+
+        case WM_NOTIFY: {
+            if (st) {
+                LRESULT hdrRes = 0;
+                if (HandleListViewHeaderCustomDraw(GetDlgItem(hwnd, IDC_LV_FOLDERS), lParam,
+                                                   st->theme, hdrRes)) {
+                    return hdrRes;
+                }
+                if (HandleListViewHeaderCustomDraw(GetDlgItem(hwnd, IDC_LV_PINNED), lParam,
+                                                   st->theme, hdrRes)) {
+                    return hdrRes;
+                }
             }
             break;
         }
@@ -784,8 +874,12 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             if (id == IDC_BTN_DEFAULTS) {
                 AdminSettings keepAdmin = st->workingSettings.admin;
+                std::vector<SyncFolderPair> keepPairs = st->workingSettings.folderPairs;
+                std::wstring keepRoot = st->workingSettings.enhancedRootPath;
                 st->workingSettings = AppSettings{};
                 st->workingSettings.admin = keepAdmin;
+                st->workingSettings.folderPairs = std::move(keepPairs);
+                st->workingSettings.enhancedRootPath = std::move(keepRoot);
                 PopulateControls(hwnd, st);
                 SendPreview(st, false);
                 return 0;
@@ -856,15 +950,18 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
         case WM_DESTROY:
             if (st) {
-                if (st->rttStopEvent) SetEvent(st->rttStopEvent);
-                if (st->rttWakeEvent) SetEvent(st->rttWakeEvent);
+                if (st->rtt) {
+                    EnterCriticalSection(&st->rtt->cs);
+                    st->rtt->selfHwnd = nullptr;
+                    LeaveCriticalSection(&st->rtt->cs);
+                    if (st->rtt->stopEvent) SetEvent(st->rtt->stopEvent);
+                    if (st->rtt->wakeEvent) SetEvent(st->rtt->wakeEvent);
+                }
                 if (st->rttThread) {
-                    WaitForSingleObject(st->rttThread, 3000);
+                    WaitForSingleObject(st->rttThread, 1500);
                     CloseHandle(st->rttThread);
                     st->rttThread = nullptr;
                 }
-                if (st->rttStopEvent) { CloseHandle(st->rttStopEvent); st->rttStopEvent = nullptr; }
-                if (st->rttWakeEvent) { CloseHandle(st->rttWakeEvent); st->rttWakeEvent = nullptr; }
                 if (st->ownerWidget && IsWindow(st->ownerWidget)) {
                     PostMessageW(st->ownerWidget, WM_APP_SETTINGS_CLOSED, 0, 0);
                 }
@@ -873,7 +970,6 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
         case WM_NCDESTROY:
             if (st) {
-                if (st->rttCsInit) { DeleteCriticalSection(&st->rttCs); st->rttCsInit = false; }
                 if (st->uiFont) DeleteObject(st->uiFont);
                 if (st->boldFont) DeleteObject(st->boldFont);
                 delete st;
@@ -946,9 +1042,28 @@ void UpdateSettingsDialogSharesInfo(HWND settingsHwnd, const SettingsDialogConte
     auto *st = reinterpret_cast<DialogState *>(GetWindowLongPtrW(settingsHwnd, GWLP_USERDATA));
     if (!st) return;
     st->ctx = ctx;
-    PopulateFoldersList(settingsHwnd, st);
-    PopulatePinnedList(settingsHwnd, st);
+    PopulateFoldersList(settingsHwnd, st, false);
+    PopulatePinnedList(settingsHwnd, st, false);
     PopulateNetworkTabText(settingsHwnd, st);
+    RefreshRttTarget(st);
+}
+
+void ReloadSettingsDialogData(HWND settingsHwnd, const AppSettings &freshSettings,
+                              const SettingsDialogContext &ctx) {
+    if (!settingsHwnd || !IsWindow(settingsHwnd)) return;
+    auto *st = reinterpret_cast<DialogState *>(GetWindowLongPtrW(settingsHwnd, GWLP_USERDATA));
+    if (!st) return;
+    st->workingSettings.admin = freshSettings.admin;
+    st->workingSettings.folderPairs = freshSettings.folderPairs;
+    st->workingSettings.enhancedRootPath = freshSettings.enhancedRootPath;
+    st->originalSettings.admin = freshSettings.admin;
+    st->originalSettings.folderPairs = freshSettings.folderPairs;
+    st->originalSettings.enhancedRootPath = freshSettings.enhancedRootPath;
+    st->ctx = ctx;
+    PopulateFoldersList(settingsHwnd, st, true);
+    PopulatePinnedList(settingsHwnd, st, true);
+    PopulateNetworkTabText(settingsHwnd, st);
+    ShowTab(settingsHwnd, st, st->activeTab);
     RefreshRttTarget(st);
 }
 

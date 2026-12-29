@@ -40,6 +40,87 @@ std::wstring GetCurrentUserSidString() {
     return res;
 }
 
+constexpr DWORD kAttrPinned = 0x00080000u;
+constexpr DWORD kReparseTagMountPoint = 0xA0000003u;
+constexpr DWORD kReparseTagSymlink = 0xA000000Cu;
+
+void ScanPinnedRecursive(const std::wstring &dir, int depth, std::vector<std::wstring> &out) {
+    if (depth > 32 || dir.empty()) return;
+    std::wstring pat = dir;
+    if (pat.back() != L'\\' && pat.back() != L'/') pat.push_back(L'\\');
+    pat.push_back(L'*');
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        std::wstring full = dir;
+        if (full.back() != L'\\' && full.back() != L'/') full.push_back(L'\\');
+        full += fd.cFileName;
+
+        bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if (isDir && isReparse &&
+            (fd.dwReserved0 == kReparseTagMountPoint || fd.dwReserved0 == kReparseTagSymlink)) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & kAttrPinned) != 0) {
+            out.push_back(full);
+            continue;
+        }
+        if (isDir) {
+            ScanPinnedRecursive(full, depth + 1, out);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+bool DehydrateSingleFile(CfApiLoader &api, const std::wstring &path) {
+    HANDLE h = CreateFileW(path.c_str(), FILE_READ_DATA | FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER zero{};
+    LARGE_INTEGER negOne{};
+    negOne.QuadPart = -1;
+    HRESULT hr = api.pCfDehydratePlaceholder(h, zero, negOne, 0, nullptr);
+    CloseHandle(h);
+    return SUCCEEDED(hr);
+}
+
+bool DehydrateDirRecursive(CfApiLoader &api, const std::wstring &dir, int depth, int &okCount,
+                           int &fileCount) {
+    if (depth > 32 || dir.empty()) return false;
+    std::wstring pat = dir;
+    if (pat.back() != L'\\' && pat.back() != L'/') pat.push_back(L'\\');
+    pat.push_back(L'*');
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        std::wstring full = dir;
+        if (full.back() != L'\\' && full.back() != L'/') full.push_back(L'\\');
+        full += fd.cFileName;
+
+        bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if (isDir) {
+            if (isReparse &&
+                (fd.dwReserved0 == kReparseTagMountPoint || fd.dwReserved0 == kReparseTagSymlink)) {
+                continue;
+            }
+            DehydrateDirRecursive(api, full, depth + 1, okCount, fileCount);
+        } else {
+            ++fileCount;
+            if (DehydrateSingleFile(api, full)) ++okCount;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return true;
+}
+
 }  // namespace
 
 CfApiProvider::CfApiProvider() {
@@ -120,6 +201,7 @@ bool CfApiProvider::ConnectSyncRoot(const std::wstring &rootPath, FetchDataCallb
     DisconnectSyncRoot();
     if (!api_.Load() || !api_.pCfConnectSyncRoot || rootPath.empty()) return false;
     EnterCriticalSection(&cs_);
+    rootPath_ = rootPath;
     fetchCb_ = std::move(onFetch);
     LeaveCriticalSection(&cs_);
 
@@ -279,22 +361,34 @@ bool CfApiProvider::MarkInSync(const std::wstring &path) {
 
 bool CfApiProvider::DehydrateFile(const std::wstring &path) {
     if (!api_.Load() || !api_.pCfDehydratePlaceholder) return false;
-    HANDLE h = CreateFileW(path.c_str(), FILE_READ_DATA | FILE_WRITE_ATTRIBUTES,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER zero{};
-    LARGE_INTEGER negOne{};
-    negOne.QuadPart = -1;
-    HRESULT hr = api_.pCfDehydratePlaceholder(h, zero, negOne, 0, nullptr);
-    CloseHandle(h);
-    return SUCCEEDED(hr);
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        int okCount = 0;
+        int fileCount = 0;
+        DehydrateDirRecursive(api_, path, 0, okCount, fileCount);
+        return (fileCount == 0) || (okCount > 0);
+    }
+    return DehydrateSingleFile(api_, path);
+}
+
+void CfApiProvider::SetRootPath(const std::wstring &rootPath) {
+    EnterCriticalSection(&cs_);
+    rootPath_ = rootPath;
+    LeaveCriticalSection(&cs_);
 }
 
 std::vector<std::wstring> CfApiProvider::GetDeduplicatedPinnedPaths() const {
+    std::vector<std::wstring> merged;
+    std::wstring root;
     EnterCriticalSection(&cs_);
-    std::vector<std::wstring> dedup = core::DeduplicatePinnedPaths(pinnedPaths_);
+    merged = pinnedPaths_;
+    root = rootPath_;
     LeaveCriticalSection(&cs_);
-    return dedup;
+
+    if (!root.empty() && GetFileAttributesW(root.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        ScanPinnedRecursive(root, 0, merged);
+    }
+    return core::DeduplicatePinnedPaths(merged);
 }
 
 void CfApiProvider::RecordPinnedPath(const std::wstring &path) {

@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,8 @@ private:
     std::vector<SyncActivityEntry> activityLog_;
     std::map<std::wstring, ULONGLONG> dirtyFiles_;       // full local path -> last write tick
     std::map<std::wstring, ULONGLONG> recentDownloads_;  // self-upload suppression map
+    std::map<std::wstring, int64_t> conflictRemoteMtime_;
+    std::set<std::wstring> forceRedownload_;
     CfApiProvider cfApi_;
     SyncClient client_;
     HANDLE stopEvent_ = nullptr;
@@ -67,6 +70,7 @@ private:
     std::atomic<bool> paused_{false};
     std::atomic<bool> manualSyncRequested_{false};
     std::atomic<bool> forceUploadNow_{false};
+    std::atomic<bool> resetCursors_{false};
     bool prevTbConnected_ = false;
 };
 

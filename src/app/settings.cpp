@@ -99,15 +99,16 @@ void WriteString(HKEY hKey, LPCWSTR name, const std::wstring &val) {
     RegSetValueExW(hKey, name, 0, REG_SZ, reinterpret_cast<const BYTE *>(val.c_str()), bytes);
 }
 
-std::wstring ProtectTokenDpapi(const std::wstring &plain) {
+std::wstring ProtectTokenDpapi(const std::wstring &plain, bool machineScope) {
     if (plain.empty()) return L"";
     DATA_BLOB in{};
     in.cbData = static_cast<DWORD>(plain.size() * sizeof(wchar_t));
     in.pbData = reinterpret_cast<BYTE *>(const_cast<wchar_t *>(plain.data()));
     DATA_BLOB out{};
+    DWORD flags = CRYPTPROTECT_UI_FORBIDDEN | (machineScope ? CRYPTPROTECT_LOCAL_MACHINE : 0u);
     if (!CryptProtectData(&in, L"SyncCrestToken", nullptr, nullptr, nullptr,
-                          CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE, &out)) {
-        return plain;
+                          flags, &out)) {
+        return L"";
     }
     static const char kHex[] = "0123456789abcdef";
     std::wstring res = L"dpapi:";
@@ -177,6 +178,30 @@ void ReadAdminFromKey(HKEY root, LPCWSTR subkey, AdminSettings &a, REGSAM extraF
     ReadBool(hKey, L"TurnBuckleEnabled", a.turnBuckleEnabled);
     ReadString(hKey, L"TurnBucklePipeName", a.turnBucklePipeName);
     ReadBool(hKey, L"CscDisabledBySyncCrest", a.cscDisabledBySyncCrest);
+    RegCloseKey(hKey);
+}
+
+void ReadUserServerOverridesFromKey(HKEY root, LPCWSTR subkey, AdminSettings &a) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return;
+    }
+    std::wstring host;
+    if (ReadString(hKey, L"ServerHost", host) && !host.empty()) {
+        a.serverHost = host;
+    }
+    ReadDword(hKey, L"ServerPort", a.serverPort);
+    std::wstring fp;
+    if (ReadString(hKey, L"ServerTlsFingerprint", fp) && !fp.empty()) {
+        a.serverTlsFingerprint = fp;
+    }
+    std::wstring rawTok;
+    if (ReadString(hKey, L"ServerAuthToken", rawTok) && !rawTok.empty()) {
+        std::wstring dec = UnprotectTokenDpapi(rawTok);
+        if (!dec.empty()) {
+            a.serverAuthToken = dec;
+        }
+    }
     RegCloseKey(hKey);
 }
 
@@ -467,9 +492,34 @@ bool SetUserStartupEnabled(bool enabled, const std::wstring & /*exePathWithArgs*
 AdminSettings LoadAdminSettings() {
     AdminSettings a;
     ReadAdminFromKey(HKEY_LOCAL_MACHINE, REG_SETTINGS_KEY, a, KEY_WOW64_64KEY);
+    ReadUserServerOverridesFromKey(HKEY_CURRENT_USER, REG_SETTINGS_KEY, a);
     ReadAdminFromKey(HKEY_LOCAL_MACHINE, REG_POLICY_KEY, a, KEY_WOW64_64KEY);
     a.Clamp();
     return a;
+}
+
+bool SaveUserServerOverride(const std::wstring &host, int port,
+                            const std::wstring &tlsFingerprint,
+                            const std::wstring &authToken) {
+    HKEY hKey = nullptr;
+    DWORD disp = 0;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_SETTINGS_KEY, 0, nullptr,
+                        REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &hKey, &disp) != ERROR_SUCCESS) {
+        return false;
+    }
+    WriteString(hKey, L"ServerHost", host);
+    WriteDword(hKey, L"ServerPort", ClampInt(port, 1, 65535));
+    if (!tlsFingerprint.empty()) {
+        WriteString(hKey, L"ServerTlsFingerprint", tlsFingerprint);
+    }
+    if (!authToken.empty()) {
+        std::wstring protectedTok = ProtectTokenDpapi(authToken, false);
+        if (!protectedTok.empty()) {
+            WriteString(hKey, L"ServerAuthToken", protectedTok);
+        }
+    }
+    RegCloseKey(hKey);
+    return true;
 }
 
 bool SaveAdminSettings(const AdminSettings &input) {
@@ -490,7 +540,7 @@ bool SaveAdminSettings(const AdminSettings &input) {
     WriteDword(hKey, L"ServerPort", a.serverPort);
     WriteString(hKey, L"ServerTlsFingerprint", a.serverTlsFingerprint);
     WriteDword(hKey, L"ServerAuthMode", a.serverAuthMode);
-    WriteString(hKey, L"ServerAuthToken", ProtectTokenDpapi(a.serverAuthToken));
+    WriteString(hKey, L"ServerAuthToken", ProtectTokenDpapi(a.serverAuthToken, true));
     WriteDword(hKey, L"TunnelTuningMode", a.tunnelTuningMode);
     WriteDword(hKey, L"ManualChunkSizeKb", a.manualChunkSizeKb);
     WriteDword(hKey, L"ManualMaxStreams", a.manualMaxStreams);

@@ -4964,9 +4964,9 @@ void SyncMonitor::RunSyncLoop() {
     }
 }
 
-bool MeasureSmbPort445Rtt(const std::wstring &host, DWORD timeoutMs, double &outRttMs) {
+bool MeasureTcpPortRtt(const std::wstring &host, int port, DWORD timeoutMs, double &outRttMs) {
     outRttMs = 0.0;
-    if (host.empty()) {
+    if (host.empty() || port <= 0 || port > 65535) {
         return false;
     }
     ADDRINFOW hints{};
@@ -4974,8 +4974,11 @@ bool MeasureSmbPort445Rtt(const std::wstring &host, DWORD timeoutMs, double &out
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
 
+    wchar_t portStr[16]{};
+    _snwprintf_s(portStr, ARRAYSIZE(portStr), _TRUNCATE, L"%d", port);
+
     ADDRINFOW *res = nullptr;
-    if (GetAddrInfoW(host.c_str(), L"445", &hints, &res) != 0 || !res) {
+    if (GetAddrInfoW(host.c_str(), portStr, &hints, &res) != 0 || !res) {
         return false;
     }
 
@@ -5050,6 +5053,10 @@ bool MeasureSmbPort445Rtt(const std::wstring &host, DWORD timeoutMs, double &out
 
     FreeAddrInfoW(res);
     return connected;
+}
+
+bool MeasureSmbPort445Rtt(const std::wstring &host, DWORD timeoutMs, double &outRttMs) {
+    return MeasureTcpPortRtt(host, 445, timeoutMs, outRttMs);
 }
 
 std::wstring FormatTimestampCompact(const SYSTEMTIME &localTime) {

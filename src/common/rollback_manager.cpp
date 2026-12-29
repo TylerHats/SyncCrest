@@ -197,8 +197,24 @@ bool ExecuteEnhancedRollback(const RollbackOptions &opts, RollbackProgressCb cb,
         }
     }
 
+    if (!m.syncRootPath.empty()) {
+        if (cb) cb(75, L"Unregistering Cloud Files sync root...");
+        HMODULE hCld = LoadLibraryExW(L"cldapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!hCld) {
+            hCld = LoadLibraryW(L"cldapi.dll");
+        }
+        if (hCld) {
+            typedef HRESULT(WINAPI *PFN_CfUnregisterSyncRoot)(LPCWSTR);
+            PFN_CfUnregisterSyncRoot pUnreg = nullptr;
+            if (ResolveProc(hCld, "CfUnregisterSyncRoot", pUnreg) && pUnreg) {
+                pUnreg(m.syncRootPath.c_str());
+            }
+            FreeLibrary(hCld);
+        }
+    }
+
     if (!m.syncRootId.empty()) {
-        if (cb) cb(80, L"Removing SyncRootManager registration...");
+        if (cb) cb(82, L"Removing SyncRootManager registration...");
         std::wstring regKey =
             L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\" +
             m.syncRootId;

@@ -32,5 +32,7 @@ HWND OpenSettingsDialog(HWND ownerWidget, const AppSettings &currentSettings,
                         const SettingsDialogContext &ctx);
 
 void UpdateSettingsDialogSharesInfo(HWND settingsHwnd, const SettingsDialogContext &ctx);
+void ReloadSettingsDialogData(HWND settingsHwnd, const AppSettings &freshSettings,
+                              const SettingsDialogContext &ctx);
 
 }  // namespace synccrest

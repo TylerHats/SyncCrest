@@ -231,6 +231,11 @@ void PopulateListAndButtons(HWND dlg, DetailsState *st) {
     SetDlgItemTextW(dlg, IDC_LBL_SUMMARY, BuildSummaryText(st->snap).c_str());
     SetDlgItemTextW(dlg, IDC_BTN_PAUSE_RESUME, st->snap.paused ? L"Resume Sync" : L"Pause Sync");
 
+    HWND btnSyncCenter = GetDlgItem(dlg, IDC_BTN_SYNC_CENTER);
+    if (btnSyncCenter) {
+        ShowWindow(btnSyncCenter, (st->snap.operatingMode == MODE_ENHANCED) ? SW_HIDE : SW_SHOW);
+    }
+
     HWND btnSync = GetDlgItem(dlg, IDC_BTN_SYNC_NOW);
     if (btnSync) {
         BOOL canSync = !st->snap.paused && !st->snap.syncRunning && st->snap.cscEnabled &&
@@ -323,11 +328,17 @@ void PopulateListAndButtons(HWND dlg, DetailsState *st) {
         item.pszText = const_cast<LPWSTR>(statusCell);
         ListView_InsertItem(lv, &item);
 
-        std::wstring emptyMsg = L"All monitored offline files are in sync.";
+        std::wstring emptyMsg = (st->snap.operatingMode == MODE_ENHANCED)
+                                    ? L"All monitored Enhanced Client folders are in sync."
+                                    : L"All monitored offline files are in sync.";
         if (!st->snap.pendingItems.empty()) {
             emptyMsg = L"No items match the current filter.";
         } else if (!st->snap.currentSyncFile.empty() && st->snap.syncRunning) {
             emptyMsg = st->snap.currentSyncFile;
+        } else if (st->snap.operatingMode == MODE_ENHANCED) {
+            if (!st->snap.serverReachable && st->snap.targetPaths.empty()) {
+                emptyMsg = L"Configure an Enhanced Server in Settings / Setup Wizard.";
+            }
         } else if (!st->snap.cscEnabled || !st->snap.cscActive) {
             emptyMsg = L"Windows Offline Files (CSC) is disabled or not yet active.";
         } else if (st->snap.totalItems == 0) {

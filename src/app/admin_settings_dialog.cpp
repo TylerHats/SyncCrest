@@ -71,6 +71,7 @@ struct AdminState {
     UINT dpi = 96;
     DialogTheme theme;
     bool saved = false;
+    bool *pClosed = nullptr;
 };
 
 int S(int px, UINT dpi) { return MulDiv(px, static_cast<int>(dpi), 96); }
@@ -336,6 +337,13 @@ LRESULT CALLBACK AdminWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             break;
         }
+        case WM_SETTINGCHANGE: {
+            if (st && lParam &&
+                _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
+                ApplyDialogDarkTheme(hwnd, st->theme);
+            }
+            return 0;
+        }
         case WM_COMMAND: {
             if (!st) break;
             int id = LOWORD(wParam);
@@ -358,12 +366,9 @@ LRESULT CALLBACK AdminWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             if (id == IDC_ADM_BTN_SAVE) {
                 ReadAdmin(hwnd, st);
-                if (!SaveAdminSettings(st->work)) {
-                    MessageBoxW(hwnd, L"Failed writing machine settings to HKLM. Ensure this dialog is running elevated.",
-                                L"SyncCrest Admin", MB_ICONERROR | MB_OK);
-                    return 0;
-                }
                 bool modeChanged = (st->work.operatingMode != st->orig.operatingMode);
+                bool headlessChanged = (st->work.operatingMode == MODE_SERVER &&
+                                        st->work.serverHeadless != st->orig.serverHeadless);
                 if (modeChanged && st->orig.operatingMode == MODE_ENHANCED) {
                     int ans = MessageBoxW(
                         hwnd,
@@ -377,6 +382,32 @@ LRESULT CALLBACK AdminWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                         rbOpts.reenableCscIfWeDisabled = true;
                         std::wstring rbErr;
                         ExecuteEnhancedRollback(rbOpts, nullptr, rbErr);
+                    }
+                }
+                if (!SaveAdminSettings(st->work)) {
+                    MessageBoxW(hwnd, L"Failed writing machine settings to HKLM. Ensure this dialog is running elevated.",
+                                L"SyncCrest Admin", MB_ICONERROR | MB_OK);
+                    return 0;
+                }
+                if (modeChanged || headlessChanged) {
+                    wchar_t exeBuf[MAX_PATH * 2]{};
+                    GetModuleFileNameW(nullptr, exeBuf, ARRAYSIZE(exeBuf));
+                    HKEY hRun = nullptr;
+                    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_RUN_KEY, 0, nullptr,
+                                        REG_OPTION_NON_VOLATILE, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                                        nullptr, &hRun, nullptr) == ERROR_SUCCESS) {
+                        if (st->work.operatingMode == MODE_SERVER && st->work.serverHeadless) {
+                            RegDeleteValueW(hRun, REG_RUN_VALUE);
+                        } else {
+                            std::wstring runVal = L"\"" + std::wstring(exeBuf) + L"\"";
+                            if (st->work.operatingMode == MODE_SERVER) {
+                                runVal += L" --server-ui";
+                            }
+                            RegSetValueExW(hRun, REG_RUN_VALUE, 0, REG_SZ,
+                                           reinterpret_cast<const BYTE *>(runVal.c_str()),
+                                           static_cast<DWORD>((runVal.size() + 1) * sizeof(wchar_t)));
+                        }
+                        RegCloseKey(hRun);
                     }
                 }
                 if (modeChanged) {
@@ -438,7 +469,9 @@ LRESULT CALLBACK AdminWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
-            PostQuitMessage(0);
+            if (st && st->pClosed) {
+                *st->pClosed = true;
+            }
             return 0;
         case WM_NCDESTROY:
             if (st) {
@@ -474,7 +507,9 @@ int RunAdminSettingsDialogModal(HWND owner) {
     HINSTANCE inst = GetModuleHandleW(nullptr);
     if (!RegisterAdminClass(inst)) return 1;
 
+    bool closed = false;
     auto *st = new AdminState();
+    st->pClosed = &closed;
     st->orig = LoadAdminSettings();
     st->work = st->orig;
     st->origCsc = ReadNetCachePolicy();
@@ -500,12 +535,30 @@ int RunAdminSettingsDialogModal(HWND owner) {
         return 1;
     }
 
+    bool disabledOwner = false;
+    if (owner && IsWindow(owner) && IsWindowEnabled(owner)) {
+        EnableWindow(owner, FALSE);
+        disabledOwner = true;
+    }
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    bool gotQuit = false;
+    WPARAM quitCode = 0;
+    while (!closed && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (!IsDialogMessageW(dlg, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+    if (msg.message == WM_QUIT) {
+        gotQuit = true;
+        quitCode = msg.wParam;
+    }
+    if (disabledOwner && IsWindow(owner)) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    if (gotQuit) {
+        PostQuitMessage(static_cast<int>(quitCode));
     }
     return 0;
 }

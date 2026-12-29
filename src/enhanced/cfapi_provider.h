@@ -38,6 +38,7 @@ public:
     bool DehydrateFile(const std::wstring &path);
 
     // Tracks user-pinned locations under the sync root, deduplicated by parent folder.
+    void SetRootPath(const std::wstring &rootPath);
     std::vector<std::wstring> GetDeduplicatedPinnedPaths() const;
     void RecordPinnedPath(const std::wstring &path);
     void RemovePinnedPath(const std::wstring &path);
@@ -49,6 +50,7 @@ private:
     CfApiLoader api_;
     CF_CONNECTION_KEY connKey_ = 0;
     FetchDataCallback fetchCb_;
+    std::wstring rootPath_;
     std::vector<std::wstring> pinnedPaths_;
     mutable CRITICAL_SECTION cs_{};
 };

@@ -2,6 +2,7 @@
 
 #include "../common/tls_schannel.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -52,7 +53,7 @@ public:
                                 const std::string &authToken,
                                 std::string &outError);
     void Disconnect();
-    bool IsConnected() const { return connected_; }
+    bool IsConnected() const { return connected_.load(); }
 
     // One-shot discovery (HELLO -> SERVER_INFO) for installer & Setup Wizard.
     static ServerDiscoveryInfo ProbeServerInfo(const std::wstring &host, int port,
@@ -66,7 +67,8 @@ public:
                          std::vector<uint8_t> &outBytes);
     bool DownloadFile(const std::string &shareId, const std::string &relPath,
                       const std::wstring &destPath, uint64_t expectedSize,
-                      const core::TunnelProfile &profile, BytesProgressCb onProgress);
+                      const core::TunnelProfile &profile, BytesProgressCb onProgress,
+                      int64_t mtimeUnixMs = 0);
     bool UploadFile(const std::string &shareId, const std::string &relPath,
                     const std::wstring &srcPath, const core::TunnelProfile &profile,
                     BytesProgressCb onProgress);
@@ -76,9 +78,10 @@ public:
 
 private:
     TlsSocket tls_;
-    bool connected_ = false;
+    std::atomic<bool> connected_{false};
     uint32_t nextStreamId_ = 1;
     ServerDiscoveryInfo serverInfo_;
+    mutable CRITICAL_SECTION txCs_{};
     mutable CRITICAL_SECTION cs_{};
 };
 

@@ -224,6 +224,7 @@ private:
     ULONGLONG lastAutoSyncTick_ = 0;
 };
 
+bool MeasureTcpPortRtt(const std::wstring &host, int port, DWORD timeoutMs, double &outRttMs);
 bool MeasureSmbPort445Rtt(const std::wstring &host, DWORD timeoutMs, double &outRttMs);
 std::wstring FormatTimestampCompact(const SYSTEMTIME &localTime);
 bool QueryOneShotStatusJson(const AppSettings &settings, std::string &outJson);

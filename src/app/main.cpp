@@ -1017,14 +1017,18 @@ std::wstring BuildDiagnosticsReportText() {
         default: break;
     }
 
-    wchar_t buf[2048]{};
+    wchar_t buf[2560]{};
     _snwprintf_s(
         buf, ARRAYSIZE(buf), _TRUNCATE,
         L"SyncCrest %ls Diagnostics Report\r\n"
         L"Generated: %ls\r\n"
+        L"Operating Mode: %ls\r\n"
+        L"Enhanced Server: %ls:%d\r\n"
+        L"Tunnel Profile: %hs (Chunk=%u KB, Streams=%u, LZ4=%ls)\r\n"
+        L"TurnBuckle Status: %ls\r\n"
         L"Windows Offline Files (CSC): %ls (%ls) | COM Events: %ls\r\n"
         L"Status: %ls | Connection: %ls | Server Reachable: %ls\r\n"
-        L"Live SMB RTT: %ls\r\n"
+        L"Live RTT: %ls\r\n"
         L"Detected Shares: %ls\r\n"
         L"UNC Filter: %ls\r\n"
         L"Counts: Cached=%d | Uploads=%d | Downloads=%d | Sparse=%d | Conflicts=%d\r\n"
@@ -1032,6 +1036,14 @@ std::wstring BuildDiagnosticsReportText() {
         L"Settings: Poll=%ds | InstantUpload=%ls (%ds) | ManualViaSyncCenter=%ls | Conflict=%ls | ShutdownGuard=%ls\r\n"
         L"Windows CSC / NetCache Policy: SlowLink=%ls (Latency=%d ms) | BgSync=%ls (%d min) | MeteredSync=%ls\r\n",
         APP_VERSION_STR, nowBuf,
+        OperatingModeLabel(g_app.settings.admin.operatingMode),
+        g_app.settings.admin.serverHost.empty() ? L"(none)" : g_app.settings.admin.serverHost.c_str(),
+        g_app.settings.admin.serverPort,
+        snap.activeTunnelProfile.profileLabel.c_str(),
+        snap.activeTunnelProfile.chunkSizeBytes / 1024u,
+        snap.activeTunnelProfile.maxConcurrentStreams,
+        snap.activeTunnelProfile.enableCompression ? L"On" : L"Off",
+        FormatTurnBuckleSummary(g_app.latestTbSnap).c_str(),
         csc.enabled ? L"Enabled" : L"Disabled", csc.active ? L"Active" : L"Inactive",
         snap.comEventsActive ? L"Subscribed" : L"Polling",
         snap.statusText.c_str(), connStr, snap.serverReachable ? L"Yes" : L"No",
@@ -1252,10 +1264,12 @@ void ShowAboutDialog() {
         L"Published by %s\n"
         L"License: %s\n"
         L"Repository: %s\n\n"
+        L"Mode: %s\n"
         L"Windows Offline Files (CSC): %s (%s)\n"
         L"COM Events: %s | Cached items: %d\n"
         L"Config Key: HKCU\\%s",
         APP_NAME, APP_TAGLINE, APP_VERSION_STR, APP_PUBLISHER, APP_LICENSE_STR, APP_REPO_URL,
+        OperatingModeLabel(g_app.settings.admin.operatingMode),
         csc.enabled ? L"Enabled" : L"Disabled", csc.active ? L"Active" : L"Inactive",
         g_app.latestSnap.comEventsActive ? L"Subscribed" : L"Polling",
         g_app.latestSnap.totalItems, REG_SETTINGS_KEY);
@@ -1294,7 +1308,9 @@ void ShowContextMenu(POINT screenPt) {
     AppendMenuW(menu, MF_STRING, IDM_DETAILS, L"Pending && &Conflicts...");
     AppendMenuW(menu, MF_STRING, IDM_ACTIVITY_LOG, L"Activity Lo&g...");
     AppendMenuW(menu, MF_STRING, IDM_COPY_DIAGNOSTICS, L"Copy &Diagnostics");
-    AppendMenuW(menu, MF_STRING, IDM_OPEN_SYNC_CENTER, L"Open Sync &Center...");
+    bool isEnhanced = (g_app.settings.admin.operatingMode == MODE_ENHANCED);
+    AppendMenuW(menu, MF_STRING, IDM_OPEN_SYNC_CENTER,
+                isEnhanced ? L"Setup / &Redirect Wizard..." : L"Open Sync &Center...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     UINT lockFlags = MF_STRING | (g_app.settings.lockPosition ? MF_CHECKED : MF_UNCHECKED);
@@ -1334,7 +1350,28 @@ void ShowContextMenu(POINT screenPt) {
             CopyDiagnosticsToClipboard(nullptr);
             break;
         case IDM_OPEN_SYNC_CENTER:
-            OpenSyncCenter();
+            if (g_app.settings.admin.operatingMode == MODE_ENHANCED) {
+                enhanced::RunSetupWizardModal(g_app.hwnd);
+                AppSettings fresh = LoadSettings();
+                fresh.hasSavedPos = g_app.settings.hasSavedPos;
+                fresh.posX = g_app.settings.posX;
+                fresh.posY = g_app.settings.posY;
+                fresh.hasAnchor = g_app.settings.hasAnchor;
+                fresh.anchorRight = g_app.settings.anchorRight;
+                fresh.anchorBottom = g_app.settings.anchorBottom;
+                fresh.anchorOffsetX = g_app.settings.anchorOffsetX;
+                fresh.anchorOffsetY = g_app.settings.anchorOffsetY;
+                g_app.settings = fresh;
+                if (!g_app.demoMode) {
+                    g_app.activeMonitor()->UpdateSettings(g_app.settings);
+                }
+                if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
+                    ReloadSettingsDialogData(g_app.settingsHwnd, g_app.settings,
+                                             BuildSettingsContext(g_app.latestSnap));
+                }
+            } else {
+                OpenSyncCenter();
+            }
             break;
         case IDM_LOCK_POS:
             g_app.settings.lockPosition = !g_app.settings.lockPosition;
@@ -1690,7 +1727,11 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
 
         case WM_LBUTTONDBLCLK: {
-            OpenSyncCenter();
+            if (g_app.settings.admin.operatingMode == MODE_ENHANCED) {
+                OpenOrFocusDetails();
+            } else {
+                OpenSyncCenter();
+            }
             return 0;
         }
 
@@ -1716,7 +1757,11 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             if (ev == WM_LBUTTONUP || ev == NIN_SELECT || ev == NIN_BALLOONUSERCLICK) {
                 OpenOrFocusDetails();
             } else if (ev == WM_LBUTTONDBLCLK) {
-                OpenSyncCenter();
+                if (g_app.settings.admin.operatingMode == MODE_ENHANCED) {
+                    OpenOrFocusDetails();
+                } else {
+                    OpenSyncCenter();
+                }
             } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
                 POINT pt{};
                 GetCursorPos(&pt);
@@ -1753,6 +1798,9 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                 }
                 if (g_app.detailsHwnd && IsWindow(g_app.detailsHwnd)) {
                     SendMessageW(g_app.detailsHwnd, WM_SETTINGCHANGE, wParam, lParam);
+                }
+                if (g_app.activityHwnd && IsWindow(g_app.activityHwnd)) {
+                    SendMessageW(g_app.activityHwnd, WM_SETTINGCHANGE, wParam, lParam);
                 }
             }
             return 0;
@@ -2005,11 +2053,51 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 
         case WM_APP_SETTINGS_OPEN_ADMIN: {
             OpenOrLaunchAdminSettings(g_app.settingsHwnd ? g_app.settingsHwnd : hwnd);
+            AppSettings fresh = LoadSettings();
+            fresh.hasSavedPos = g_app.settings.hasSavedPos;
+            fresh.posX = g_app.settings.posX;
+            fresh.posY = g_app.settings.posY;
+            fresh.hasAnchor = g_app.settings.hasAnchor;
+            fresh.anchorRight = g_app.settings.anchorRight;
+            fresh.anchorBottom = g_app.settings.anchorBottom;
+            fresh.anchorOffsetX = g_app.settings.anchorOffsetX;
+            fresh.anchorOffsetY = g_app.settings.anchorOffsetY;
+            g_app.settings = fresh;
+            if (!g_app.demoMode) {
+                g_app.activeMonitor()->UpdateSettings(g_app.settings);
+                bool tbOn = g_app.settings.admin.turnBuckleEnabled &&
+                            g_app.settings.turnBuckleUserEnabled;
+                g_app.turnBuckle.UpdateConfig(tbOn, g_app.settings.admin.turnBucklePipeName);
+            }
+            if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
+                ReloadSettingsDialogData(g_app.settingsHwnd, g_app.settings,
+                                         BuildSettingsContext(g_app.latestSnap));
+            }
             return 0;
         }
 
         case WM_APP_SETTINGS_OPEN_WIZARD: {
             enhanced::RunSetupWizardModal(g_app.settingsHwnd ? g_app.settingsHwnd : hwnd);
+            AppSettings fresh = LoadSettings();
+            fresh.hasSavedPos = g_app.settings.hasSavedPos;
+            fresh.posX = g_app.settings.posX;
+            fresh.posY = g_app.settings.posY;
+            fresh.hasAnchor = g_app.settings.hasAnchor;
+            fresh.anchorRight = g_app.settings.anchorRight;
+            fresh.anchorBottom = g_app.settings.anchorBottom;
+            fresh.anchorOffsetX = g_app.settings.anchorOffsetX;
+            fresh.anchorOffsetY = g_app.settings.anchorOffsetY;
+            g_app.settings = fresh;
+            if (!g_app.demoMode) {
+                g_app.activeMonitor()->UpdateSettings(g_app.settings);
+                bool tbOn = g_app.settings.admin.turnBuckleEnabled &&
+                            g_app.settings.turnBuckleUserEnabled;
+                g_app.turnBuckle.UpdateConfig(tbOn, g_app.settings.admin.turnBucklePipeName);
+            }
+            if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
+                ReloadSettingsDialogData(g_app.settingsHwnd, g_app.settings,
+                                         BuildSettingsContext(g_app.latestSnap));
+            }
             return 0;
         }
 
@@ -2018,6 +2106,10 @@ LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             if (p) {
                 g_app.activeMonitor()->UnpinLocation(*p, true);
                 delete p;
+                if (g_app.settingsHwnd && IsWindow(g_app.settingsHwnd)) {
+                    ReloadSettingsDialogData(g_app.settingsHwnd, g_app.settings,
+                                             BuildSettingsContext(g_app.latestSnap));
+                }
             }
             return 0;
         }
@@ -2115,6 +2207,14 @@ void WriteStdoutUtf8(const std::string &data) {
     }
 }
 
+void InitAllCommonControls() {
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_WIN95_CLASSES | ICC_BAR_CLASSES | ICC_UPDOWN_CLASS |
+                ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS;
+    InitCommonControlsEx(&icc);
+}
+
 }  // namespace
 
 }  // namespace synccrest
@@ -2165,7 +2265,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     if (wantAdminSettings) {
         HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        InitCommonControls();
+        InitAllCommonControls();
         InitDarkModeMenuSupport();
         int rc = RunAdminSettingsDialogModal(nullptr);
         if (SUCCEEDED(comHr)) CoUninitialize();
@@ -2174,18 +2274,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     if (wantSetupWizard) {
         HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        InitCommonControls();
+        WSADATA wsaData{};
+        bool wsaInit = (WSAStartup(MAKEWORD(2, 2), &wsaData) == 0);
+        InitAllCommonControls();
         InitDarkModeMenuSupport();
         int rc = enhanced::RunSetupWizardModal(nullptr);
-        if (SUCCEEDED(comHr)) CoUninitialize();
-        return rc;
-    }
-
-    if (wantServerUi || LoadAdminSettings().operatingMode == MODE_SERVER) {
-        HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        InitCommonControls();
-        InitDarkModeMenuSupport();
-        int rc = server::RunServerGuiApp(hInstance);
+        if (wsaInit) WSACleanup();
         if (SUCCEEDED(comHr)) CoUninitialize();
         return rc;
     }
@@ -2203,6 +2297,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         if (wsaInit) WSACleanup();
         if (SUCCEEDED(comHr)) CoUninitialize();
         return 0;
+    }
+
+    if (wantServerUi || LoadAdminSettings().operatingMode == MODE_SERVER) {
+        HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        InitAllCommonControls();
+        InitDarkModeMenuSupport();
+        int rc = server::RunServerGuiApp(hInstance);
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        return rc;
     }
 
     HANDLE mutex = CreateMutexW(nullptr, TRUE, APP_MUTEX_NAME);
@@ -2225,10 +2328,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     WSADATA wsaData{};
     bool wsaInit = (WSAStartup(MAKEWORD(2, 2), &wsaData) == 0);
 
-    INITCOMMONCONTROLSEX icc{};
-    icc.dwSize = sizeof(icc);
-    icc.dwICC = ICC_WIN95_CLASSES | ICC_BAR_CLASSES | ICC_UPDOWN_CLASS | ICC_LISTVIEW_CLASSES;
-    InitCommonControlsEx(&icc);
+    InitAllCommonControls();
 
     Gdiplus::GdiplusStartupInput gdiInput;
     ULONG_PTR gdiToken = 0;

@@ -9,19 +9,24 @@
 namespace synccrest::enhanced {
 
 SyncClient::SyncClient() {
+    InitializeCriticalSection(&txCs_);
     InitializeCriticalSection(&cs_);
 }
 
 SyncClient::~SyncClient() {
     Disconnect();
     DeleteCriticalSection(&cs_);
+    DeleteCriticalSection(&txCs_);
 }
 
 void SyncClient::Disconnect() {
+    connected_.store(false);
+    EnterCriticalSection(&txCs_);
     EnterCriticalSection(&cs_);
     tls_.Close();
-    connected_ = false;
+    connected_.store(false);
     LeaveCriticalSection(&cs_);
+    LeaveCriticalSection(&txCs_);
 }
 
 ServerDiscoveryInfo SyncClient::ProbeServerInfo(const std::wstring &host, int port,
@@ -65,10 +70,12 @@ bool SyncClient::ConnectAndAuthenticate(const std::wstring &host, int port,
                                         const std::string &authToken,
                                         std::string &outError) {
     Disconnect();
+    EnterCriticalSection(&txCs_);
     EnterCriticalSection(&cs_);
     std::string peerFp;
     if (!tls_.ConnectClient(host, port, expectedFingerprint, 5000, peerFp, outError)) {
         LeaveCriticalSection(&cs_);
+        LeaveCriticalSection(&txCs_);
         return false;
     }
 
@@ -79,6 +86,7 @@ bool SyncClient::ConnectAndAuthenticate(const std::wstring &host, int port,
         outError = "HELLO failed";
         tls_.Close();
         LeaveCriticalSection(&cs_);
+        LeaveCriticalSection(&txCs_);
         return false;
     }
     core::WireFrame infoFrame;
@@ -86,6 +94,7 @@ bool SyncClient::ConnectAndAuthenticate(const std::wstring &host, int port,
         outError = "Missing SERVER_INFO";
         tls_.Close();
         LeaveCriticalSection(&cs_);
+        LeaveCriticalSection(&txCs_);
         return false;
     }
     core::JsonValue ij;
@@ -153,8 +162,9 @@ bool SyncClient::ConnectAndAuthenticate(const std::wstring &host, int port,
             if (hasCtx) DeleteSecurityContext(&sspiCtx);
             FreeCredentialsHandle(&sspiCred);
             if (sspiOk) {
-                connected_ = true;
+                connected_.store(true);
                 LeaveCriticalSection(&cs_);
+                LeaveCriticalSection(&txCs_);
                 return true;
             }
         }
@@ -162,6 +172,7 @@ bool SyncClient::ConnectAndAuthenticate(const std::wstring &host, int port,
             outError = "SSPI authentication failed";
             tls_.Close();
             LeaveCriticalSection(&cs_);
+            LeaveCriticalSection(&txCs_);
             return false;
         }
     }
@@ -174,6 +185,7 @@ bool SyncClient::ConnectAndAuthenticate(const std::wstring &host, int port,
         outError = "Auth send failed";
         tls_.Close();
         LeaveCriticalSection(&cs_);
+        LeaveCriticalSection(&txCs_);
         return false;
     }
     core::WireFrame authResp;
@@ -181,18 +193,22 @@ bool SyncClient::ConnectAndAuthenticate(const std::wstring &host, int port,
         outError = "Authentication rejected";
         tls_.Close();
         LeaveCriticalSection(&cs_);
+        LeaveCriticalSection(&txCs_);
         return false;
     }
-    connected_ = true;
+    connected_.store(true);
     LeaveCriticalSection(&cs_);
+    LeaveCriticalSection(&txCs_);
     return true;
 }
 
 bool SyncClient::ListShares(std::vector<ServerShareSummary> &outShares) {
     outShares.clear();
+    EnterCriticalSection(&txCs_);
     EnterCriticalSection(&cs_);
-    if (!connected_) {
+    if (!connected_.load()) {
         LeaveCriticalSection(&cs_);
+        LeaveCriticalSection(&txCs_);
         return false;
     }
     uint32_t sid = nextStreamId_++;
@@ -200,6 +216,7 @@ bool SyncClient::ListShares(std::vector<ServerShareSummary> &outShares) {
     core::WireFrame resp;
     if (ok) ok = tls_.RecvFrame(resp) && resp.header.type == core::FrameType::SharesList;
     LeaveCriticalSection(&cs_);
+    LeaveCriticalSection(&txCs_);
     if (!ok) return false;
 
     core::JsonValue j;
@@ -222,9 +239,11 @@ bool SyncClient::GetTreeDelta(const std::string &shareId, uint64_t sinceSeq,
                               std::vector<RemoteDeltaEntry> &outEntries, uint64_t &outCursor) {
     outEntries.clear();
     outCursor = sinceSeq;
+    EnterCriticalSection(&txCs_);
     EnterCriticalSection(&cs_);
-    if (!connected_) {
+    if (!connected_.load()) {
         LeaveCriticalSection(&cs_);
+        LeaveCriticalSection(&txCs_);
         return false;
     }
     core::JsonValue req = core::JsonValue::MakeObject();
@@ -235,6 +254,7 @@ bool SyncClient::GetTreeDelta(const std::string &shareId, uint64_t sinceSeq,
     core::WireFrame resp;
     if (ok) ok = tls_.RecvFrame(resp) && resp.header.type == core::FrameType::TreeDelta;
     LeaveCriticalSection(&cs_);
+    LeaveCriticalSection(&txCs_);
     if (!ok) return false;
 
     core::JsonValue j;
@@ -260,9 +280,11 @@ bool SyncClient::FetchChunkBytes(const std::string &shareId, const std::string &
                                  uint64_t offset, uint32_t length,
                                  std::vector<uint8_t> &outBytes) {
     outBytes.clear();
+    EnterCriticalSection(&txCs_);
     EnterCriticalSection(&cs_);
-    if (!connected_) {
+    if (!connected_.load()) {
         LeaveCriticalSection(&cs_);
+        LeaveCriticalSection(&txCs_);
         return false;
     }
     core::JsonValue req = core::JsonValue::MakeObject();
@@ -275,6 +297,7 @@ bool SyncClient::FetchChunkBytes(const std::string &shareId, const std::string &
     core::WireFrame resp;
     bool got = sent && tls_.RecvFrame(resp) && resp.header.type == core::FrameType::ChunkData;
     LeaveCriticalSection(&cs_);
+    LeaveCriticalSection(&txCs_);
 
     if (!got) return false;
     std::vector<uint8_t> raw;
@@ -283,6 +306,7 @@ bool SyncClient::FetchChunkBytes(const std::string &shareId, const std::string &
     if (!core::DecodeChunkMeta(raw.data(), raw.size(), meta)) return false;
 
     size_t dataBytes = raw.size() - core::kChunkMetaSize;
+    if (meta.offset != offset || meta.rawLen != dataBytes) return false;
     uint8_t digest[32]{};
     if (!ComputeSha256Bytes(raw.data() + core::kChunkMetaSize, dataBytes, digest) ||
         std::memcmp(digest, meta.sha256, 32) != 0) {
@@ -296,8 +320,10 @@ bool SyncClient::FetchChunkBytes(const std::string &shareId, const std::string &
 
 bool SyncClient::DownloadFile(const std::string &shareId, const std::string &relPath,
                               const std::wstring &destPath, uint64_t expectedSize,
-                              const core::TunnelProfile &profile, BytesProgressCb onProgress) {
-    HANDLE h = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                              const core::TunnelProfile &profile, BytesProgressCb onProgress,
+                              int64_t mtimeUnixMs) {
+    std::wstring tmpPath = destPath + L".synccrest.tmp";
+    HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
 
@@ -328,8 +354,27 @@ bool SyncClient::DownloadFile(const std::string &shareId, const std::string &rel
         if (expectedSize == 0 || dataBytes == 0) break;
     }
 
+    if (ok && expectedSize > 0 && offset < expectedSize) {
+        ok = false;
+    }
+    if (ok && mtimeUnixMs > 0) {
+        constexpr uint64_t kEpochDiff = 116444736000000000ULL;
+        ULARGE_INTEGER uli{};
+        uli.QuadPart = static_cast<uint64_t>(mtimeUnixMs) * 10000ULL + kEpochDiff;
+        FILETIME ft{uli.LowPart, uli.HighPart};
+        SetFileTime(h, nullptr, nullptr, &ft);
+    }
+
     CloseHandle(h);
-    if (!ok) DeleteFileW(destPath.c_str());
+    if (ok) {
+        if (!MoveFileExW(tmpPath.c_str(), destPath.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            ok = false;
+        }
+    }
+    if (!ok) {
+        DeleteFileW(tmpPath.c_str());
+    }
     return ok;
 }
 
@@ -340,9 +385,11 @@ bool SyncClient::UploadFile(const std::string &shareId, const std::string &relPa
                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
 
+    EnterCriticalSection(&txCs_);
     EnterCriticalSection(&cs_);
-    if (!connected_) {
+    if (!connected_.load()) {
         LeaveCriticalSection(&cs_);
+        LeaveCriticalSection(&txCs_);
         CloseHandle(h);
         return false;
     }
@@ -355,6 +402,11 @@ bool SyncClient::UploadFile(const std::string &shareId, const std::string &relPa
     if (ok) ok = tls_.RecvFrame(ack) && ack.header.type == core::FrameType::UploadAck;
     LeaveCriticalSection(&cs_);
     if (!ok) {
+        EnterCriticalSection(&cs_);
+        connected_.store(false);
+        tls_.Close();
+        LeaveCriticalSection(&cs_);
+        LeaveCriticalSection(&txCs_);
         CloseHandle(h);
         return false;
     }
@@ -375,13 +427,16 @@ bool SyncClient::UploadFile(const std::string &shareId, const std::string &relPa
         core::ChunkDataMeta meta;
         meta.offset = offset;
         meta.rawLen = rd;
-        ComputeSha256Bytes(buf.data() + core::kChunkMetaSize, rd, meta.sha256);
+        if (!ComputeSha256Bytes(buf.data() + core::kChunkMetaSize, rd, meta.sha256)) {
+            ok = false;
+            break;
+        }
         core::EncodeChunkMeta(meta, buf.data());
 
         core::WireFrame chunkF = core::BuildFrame(
             core::FrameType::UploadChunk, sid, buf.data(), core::kChunkMetaSize + rd, 0, tryComp);
         EnterCriticalSection(&cs_);
-        ok = connected_ && tls_.SendFrame(chunkF);
+        ok = connected_.load() && tls_.SendFrame(chunkF);
         LeaveCriticalSection(&cs_);
         if (ok) {
             offset += rd;
@@ -392,11 +447,18 @@ bool SyncClient::UploadFile(const std::string &shareId, const std::string &relPa
 
     if (ok) {
         EnterCriticalSection(&cs_);
-        ok = connected_ && tls_.SendFrame(core::BuildFrame(core::FrameType::UploadCommit, sid, nullptr, 0));
+        ok = connected_.load() && tls_.SendFrame(core::BuildFrame(core::FrameType::UploadCommit, sid, nullptr, 0));
         if (ok) ok = tls_.RecvFrame(ack) && ack.header.type == core::FrameType::UploadAck &&
                      (ack.header.flags & core::FLAG_ERROR) == 0;
         LeaveCriticalSection(&cs_);
     }
+    if (!ok) {
+        EnterCriticalSection(&cs_);
+        connected_.store(false);
+        tls_.Close();
+        LeaveCriticalSection(&cs_);
+    }
+    LeaveCriticalSection(&txCs_);
     return ok;
 }
 
@@ -406,9 +468,11 @@ bool SyncClient::Ping(double &outRttMs) {
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
 
+    EnterCriticalSection(&txCs_);
     EnterCriticalSection(&cs_);
-    if (!connected_) {
+    if (!connected_.load()) {
         LeaveCriticalSection(&cs_);
+        LeaveCriticalSection(&txCs_);
         return false;
     }
     uint32_t sid = nextStreamId_++;
@@ -416,6 +480,7 @@ bool SyncClient::Ping(double &outRttMs) {
     core::WireFrame pong;
     if (ok) ok = tls_.RecvFrame(pong) && pong.header.type == core::FrameType::Pong;
     LeaveCriticalSection(&cs_);
+    LeaveCriticalSection(&txCs_);
 
     if (!ok) return false;
     QueryPerformanceCounter(&t1);

@@ -55,6 +55,7 @@ struct WizState {
     std::vector<SyncFolderPair> customPairs;
     bool cscWasEnabled = false;
     bool done = false;
+    bool *pClosed = nullptr;
 };
 
 std::wstring U8ToWw(const std::string &s) {
@@ -66,7 +67,9 @@ std::wstring U8ToWw(const std::string &s) {
     return out;
 }
 
-int CopyFolderRecursive(const std::wstring &src, const std::wstring &dst) {
+int CopyFolderRecursive(const std::wstring &src, const std::wstring &dst, int *ioFiles = nullptr) {
+    int localFiles = 0;
+    int *filesCounter = ioFiles ? ioFiles : &localFiles;
     int count = 0;
     CreateDirectoryW(dst.c_str(), nullptr);
     std::wstring pat = src + L"\\*";
@@ -75,12 +78,20 @@ int CopyFolderRecursive(const std::wstring &src, const std::wstring &dst) {
     if (h == INVALID_HANDLE_VALUE) return 0;
     do {
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
         std::wstring sPath = src + L"\\" + fd.cFileName;
         std::wstring dPath = dst + L"\\" + fd.cFileName;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            count += CopyFolderRecursive(sPath, dPath);
+            count += CopyFolderRecursive(sPath, dPath, filesCounter);
         } else {
             if (CopyFileW(sPath.c_str(), dPath.c_str(), TRUE)) ++count;
+            if ((++(*filesCounter) % 16) == 0) {
+                MSG m{};
+                while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            }
         }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
@@ -162,7 +173,7 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SendMessageW(cbShare, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"share_1 (default)"));
             SendMessageW(cbShare, CB_SETCURSEL, 0, 0);
 
-            HWND g2 = CreateWindowExW(0, L"BUTTON", L"2. Redirected Folders & Sync Policy",
+            HWND g2 = CreateWindowExW(0, L"BUTTON", L"2. Redirected Folders && Sync Policy",
                                       WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
                                       S(14), S(146), S(560), S(148), hwnd, nullptr, inst, nullptr);
             apply(g2, st->boldFont);
@@ -257,6 +268,13 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
         }
+        case WM_SETTINGCHANGE: {
+            if (st && lParam &&
+                _wcsicmp(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0) {
+                ApplyDialogDarkTheme(hwnd, st->theme);
+            }
+            return 0;
+        }
         case WM_COMMAND: {
             if (!st) break;
             int id = LOWORD(wParam);
@@ -318,10 +336,16 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         size_t sl = wp.find_last_of(L"\\/");
                         std::wstring base = (sl == std::wstring::npos) ? wp : wp.substr(sl + 1);
                         int hyd = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_WIZ_CB_HYDRATION, CB_GETCURSEL, 0, 0));
+                        std::wstring selectedShareId = L"share_1";
+                        int selShare = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_WIZ_CB_SHARE, CB_GETCURSEL, 0, 0));
+                        if (selShare >= 0 && static_cast<size_t>(selShare) < st->shares.size()) {
+                            selectedShareId = U8ToWw(st->shares[static_cast<size_t>(selShare)].id);
+                        }
                         SyncFolderPair cp;
                         cp.id = L"custom_" + std::to_wstring(st->customPairs.size() + 1);
                         cp.label = base;
-                        cp.remoteShareId = L"share_1";
+                        cp.remoteShareId = selectedShareId;
+                        cp.remoteSubpath = base;
                         cp.localPath = wp;
                         cp.hydrationPolicy = (hyd == 1) ? HYDRATE_ON_DEMAND : HYDRATE_KEEP_LOCAL;
                         cp.enabled = true;
@@ -341,9 +365,22 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 std::wstring syncRootId;
                 cf.RegisterSyncRoot(root, L"SyncCrest", syncRootId);
 
+                RollbackManifest existingRb;
+                LoadRollbackManifest(existingRb);
+
                 RollbackManifest rb;
                 rb.syncRootPath = root;
-                rb.syncRootId = syncRootId;
+                rb.syncRootId = syncRootId.empty() ? existingRb.syncRootId : syncRootId;
+                rb.cscDisabledBySyncCrest = existingRb.cscDisabledBySyncCrest;
+
+                auto findExistingOrig = [&](const std::wstring &name) -> std::wstring {
+                    for (const auto &ekf : existingRb.folders) {
+                        if (_wcsicmp(ekf.name.c_str(), name.c_str()) == 0 && !ekf.originalPath.empty()) {
+                            return ekf.originalPath;
+                        }
+                    }
+                    return L"";
+                };
 
                 int hyd = static_cast<int>(SendDlgItemMessageW(hwnd, IDC_WIZ_CB_HYDRATION, CB_GETCURSEL, 0, 0));
                 bool doCopy = (IsDlgButtonChecked(hwnd, IDC_WIZ_CHK_COPY) == BST_CHECKED);
@@ -373,7 +410,10 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     CreateDirectoryW(newPath.c_str(), nullptr);
 
                     if (!origPath.empty()) {
-                        SavedKnownFolder kf{defs[i].name, origPath, newPath};
+                        std::wstring preservedOrig = findExistingOrig(defs[i].name);
+                        SavedKnownFolder kf{defs[i].name,
+                                            preservedOrig.empty() ? origPath : preservedOrig,
+                                            newPath};
                         rb.folders.push_back(kf);
                         if (doCopy && _wcsicmp(origPath.c_str(), newPath.c_str()) != 0) {
                             SetDlgItemTextW(hwnd, IDC_WIZ_LBL_STATUS,
@@ -417,13 +457,23 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 wchar_t tokBuf[512]{};
                 GetDlgItemTextW(hwnd, IDC_WIZ_ED_HOST, hostBuf, ARRAYSIZE(hostBuf));
                 GetDlgItemTextW(hwnd, IDC_WIZ_ED_TOKEN, tokBuf, ARRAYSIZE(tokBuf));
+                int port = static_cast<int>(GetDlgItemInt(hwnd, IDC_WIZ_ED_PORT, nullptr, FALSE));
+                if (port <= 0) port = 9443;
+                std::wstring fpW = st->probe.tlsFingerprint.empty()
+                                       ? adm.serverTlsFingerprint
+                                       : U8ToWw(st->probe.tlsFingerprint);
+
+                SaveUserServerOverride(hostBuf, port, fpW, tokBuf);
+                AppSettings userCfg = LoadSettings();
+                userCfg.enhancedRootPath = root;
+                SaveSettings(userCfg);
+
                 adm.operatingMode = MODE_ENHANCED;
                 adm.serverHost = hostBuf;
-                adm.serverPort = static_cast<int>(GetDlgItemInt(hwnd, IDC_WIZ_ED_PORT, nullptr, FALSE));
-                if (adm.serverPort <= 0) adm.serverPort = 9443;
+                adm.serverPort = port;
                 if (tokBuf[0] != L'\0') adm.serverAuthToken = tokBuf;
                 if (!st->probe.tlsFingerprint.empty()) {
-                    adm.serverTlsFingerprint = U8ToWw(st->probe.tlsFingerprint);
+                    adm.serverTlsFingerprint = fpW;
                 }
                 SaveAdminSettings(adm);
 
@@ -443,7 +493,9 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
-            PostQuitMessage(0);
+            if (st && st->pClosed) {
+                *st->pClosed = true;
+            }
             return 0;
         case WM_NCDESTROY:
             if (st) {
@@ -474,7 +526,9 @@ int RunSetupWizardModal(HWND owner) {
             inst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
         reg = (RegisterClassExW(&wc) != 0);
     }
+    bool closed = false;
     auto *st = new WizState();
+    st->pClosed = &closed;
     UINT d = GetDpiForWindowCompat(owner);
     RECT rc{0, 0, MulDiv(590, d, 96), MulDiv(432, d, 96)};
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE, 0);
@@ -487,12 +541,30 @@ int RunSetupWizardModal(HWND owner) {
         delete st;
         return 1;
     }
+    bool disabledOwner = false;
+    if (owner && IsWindow(owner) && IsWindowEnabled(owner)) {
+        EnableWindow(owner, FALSE);
+        disabledOwner = true;
+    }
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    bool gotQuit = false;
+    WPARAM quitCode = 0;
+    while (!closed && GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (!IsDialogMessageW(dlg, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+    if (msg.message == WM_QUIT) {
+        gotQuit = true;
+        quitCode = msg.wParam;
+    }
+    if (disabledOwner && IsWindow(owner)) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    if (gotQuit) {
+        PostQuitMessage(static_cast<int>(quitCode));
     }
     return 0;
 }
