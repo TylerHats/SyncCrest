@@ -18,6 +18,7 @@
 #include "../common/netcache_policy.h"
 #include "../common/theme_helper.h"
 #include "../common/turnbuckle_client.h"
+#include "../server/server_gui.h"
 #include "activity_dialog.h"
 #include "admin_settings_dialog.h"
 #include "details_dialog.h"
@@ -2122,6 +2123,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     bool wantExit = argv && HasCmdFlag(argc, argv, L"--exit");
     bool wantSettings = argv && HasCmdFlag(argc, argv, L"--settings");
     bool wantAdminSettings = argv && HasCmdFlag(argc, argv, L"--admin-settings");
+    bool wantServerUi = argv && HasCmdFlag(argc, argv, L"--server-ui");
     bool wantDetailsDemo = argv && HasCmdFlag(argc, argv, L"--details-demo");
     bool wantActivityDemo = argv && HasCmdFlag(argc, argv, L"--activity-demo");
     bool wantStatusJson = argv && HasCmdFlag(argc, argv, L"--status-json");
@@ -2150,6 +2152,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         InitCommonControls();
         InitDarkModeMenuSupport();
         int rc = RunAdminSettingsDialogModal(nullptr);
+        if (SUCCEEDED(comHr)) CoUninitialize();
+        return rc;
+    }
+
+    if (wantServerUi || LoadAdminSettings().operatingMode == MODE_SERVER) {
+        HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        InitCommonControls();
+        InitDarkModeMenuSupport();
+        int rc = server::RunServerGuiApp(hInstance);
         if (SUCCEEDED(comHr)) CoUninitialize();
         return rc;
     }

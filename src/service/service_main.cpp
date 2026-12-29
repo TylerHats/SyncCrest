@@ -16,6 +16,8 @@
 #include "../common/svc_ipc.h"
 #include "../common/turnbuckle_client.h"
 #include "../core/json_lite.h"
+#include "../server/server_config.h"
+#include "../server/sync_server.h"
 
 namespace synccrest {
 
@@ -26,6 +28,7 @@ SERVICE_STATUS_HANDLE g_svcStatusHandle = nullptr;
 HANDLE g_stopEvent = nullptr;
 HANDLE g_pipeThread = nullptr;
 TurnBuckleClient g_tbClient;
+server::SyncServer g_syncServer;
 CRITICAL_SECTION g_stateCs{};
 core::TurnBuckleSnapshot g_latestTb;
 int g_operatingMode = MODE_CSC;
@@ -117,11 +120,29 @@ std::string HandlePipeCommand(const std::string &line) {
         AdminSettings adm = LoadAdminSettings();
         g_operatingMode = adm.operatingMode;
         g_tbClient.UpdateConfig(adm.turnBuckleEnabled, adm.turnBucklePipeName);
+        if (adm.operatingMode == MODE_SERVER) {
+            server::ServerConfig sc = server::LoadServerConfig();
+            if (g_syncServer.IsRunning()) {
+                g_syncServer.ReloadConfig(sc);
+            } else {
+                std::string srvErr;
+                g_syncServer.Start(sc, srvErr);
+            }
+        } else if (g_syncServer.IsRunning()) {
+            g_syncServer.Stop();
+        }
         resp["reloaded"] = true;
+    } else if (cmd == "trigger_reindex") {
+        g_syncServer.TriggerReindex();
+        resp["reindexing"] = true;
     } else if (cmd == "get_server_metrics") {
-        resp["connected_clients"] = 0;
-        resp["bytes_sent"] = static_cast<int64_t>(0);
-        resp["bytes_recv"] = static_cast<int64_t>(0);
+        server::ServerMetrics m = g_syncServer.GetMetrics();
+        resp["running"] = g_syncServer.IsRunning();
+        resp["listen_port"] = m.listenPort;
+        resp["tls_fingerprint"] = m.tlsFingerprint;
+        resp["connected_clients"] = m.connectedClients;
+        resp["bytes_sent"] = static_cast<int64_t>(m.bytesSent);
+        resp["bytes_recv"] = static_cast<int64_t>(m.bytesRecv);
     } else {
         resp["ok"] = false;
         resp["error"] = "unknown_cmd";
@@ -229,11 +250,17 @@ VOID WINAPI ServiceMain(DWORD /*argc*/, LPWSTR * /*argv*/) {
             LeaveCriticalSection(&g_stateCs);
         });
 
+    if (g_operatingMode == MODE_SERVER) {
+        std::string srvErr;
+        g_syncServer.Start(server::LoadServerConfig(), srvErr);
+    }
+
     g_pipeThread = CreateThread(nullptr, 0, PipeServerThreadProc, nullptr, 0, nullptr);
     ReportServiceState(SERVICE_RUNNING);
 
     WaitForSingleObject(g_stopEvent, INFINITE);
 
+    g_syncServer.Stop();
     g_tbClient.Stop();
     if (g_pipeThread) {
         WaitForSingleObject(g_pipeThread, 3000);

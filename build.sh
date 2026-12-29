@@ -87,9 +87,12 @@ echo "=== [4/7] Building SyncCrest.exe, SyncCrestSvc.exe, and Uninstall.exe ==="
   src/app/update_checker.cpp \
   src/common/turnbuckle_client.cpp \
   src/common/rollback_manager.cpp \
+  src/common/tls_schannel.cpp \
+  src/server/server_config.cpp \
+  src/server/server_gui.cpp \
   "$BUILD_DIR/app_res.o" \
   "${COMMON_LDFLAGS[@]}" \
-  -lgdiplus -lole32 -loleaut32 -lwbemuuid -luuid -lcomctl32 -lcomdlg32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -liphlpapi -lwinhttp -ldwmapi -luxtheme -lcrypt32 \
+  -lgdiplus -lole32 -loleaut32 -lwbemuuid -luuid -lcomctl32 -lcomdlg32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -liphlpapi -lwinhttp -ldwmapi -luxtheme -lcrypt32 -lsecur32 -lbcrypt \
   -o "$DIST_DIR/SyncCrest.exe"
 
 "$CXX" "${COMMON_CXXFLAGS[@]}" \
@@ -97,9 +100,13 @@ echo "=== [4/7] Building SyncCrest.exe, SyncCrestSvc.exe, and Uninstall.exe ==="
   src/app/settings.cpp \
   src/common/turnbuckle_client.cpp \
   src/common/rollback_manager.cpp \
+  src/common/tls_schannel.cpp \
+  src/server/server_config.cpp \
+  src/server/server_indexer.cpp \
+  src/server/sync_server.cpp \
   "$BUILD_DIR/service_res.o" \
   "${COMMON_LDFLAGS[@]}" \
-  -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lcrypt32 -lws2_32 \
+  -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lcrypt32 -lws2_32 -lsecur32 -lbcrypt \
   -o "$DIST_DIR/SyncCrestSvc.exe"
 
 "$CXX" "${COMMON_CXXFLAGS[@]}" \
