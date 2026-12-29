@@ -16,6 +16,7 @@
 #include "../common/app_info.h"
 #include "../common/csc_helper.h"
 #include "../common/netcache_policy.h"
+#include "../common/rollback_manager.h"
 #include "../common/theme_helper.h"
 
 namespace synccrest {
@@ -151,8 +152,32 @@ void ScheduleSelfDeleteNow() {
     ScheduleSelfDelete(selfExe, installDir);
 }
 
+void StopAndDeleteService() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    SC_HANDLE svc = OpenServiceW(scm, SVC_NAME, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
+    if (svc) {
+        SERVICE_STATUS st{};
+        ControlService(svc, SERVICE_CONTROL_STOP, &st);
+        for (int i = 0; i < 20; ++i) {
+            if (!QueryServiceStatus(svc, &st) || st.dwCurrentState == SERVICE_STOPPED) break;
+            Sleep(150);
+        }
+        DeleteService(svc);
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+}
+
 bool PerformUninstall(bool purgeSettings, bool resetCscPolicy) {
     StopRunningWidgetInstances(3500);
+    StopAndDeleteService();
+
+    std::wstring rbErr;
+    RollbackOptions rbOpts;
+    rbOpts.restoreKnownFolders = true;
+    rbOpts.reenableCscIfWeDisabled = true;
+    ExecuteEnhancedRollback(rbOpts, nullptr, rbErr);
 
     DeleteRegistryValue(HKEY_LOCAL_MACHINE, REG_RUN_KEY, REG_RUN_VALUE, KEY_WOW64_64KEY);
     DeleteRegistryValue(HKEY_CURRENT_USER, REG_RUN_KEY, REG_RUN_VALUE, 0);
@@ -174,9 +199,12 @@ bool PerformUninstall(bool purgeSettings, bool resetCscPolicy) {
     std::wstring selfExe = GetExePath();
     std::wstring installDir = GetDirName(selfExe);
     if (!installDir.empty()) {
-        std::wstring appExe = installDir + L"\\" + APP_EXE_NAME;
-        if (!DeleteFileW(appExe.c_str()) && GetFileAttributesW(appExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            MoveFileExW(appExe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        const wchar_t *bins[2] = {APP_EXE_NAME, SVC_EXE_NAME};
+        for (const wchar_t *bn : bins) {
+            std::wstring p = installDir + L"\\" + bn;
+            if (!DeleteFileW(p.c_str()) && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                MoveFileExW(p.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
         }
     }
 

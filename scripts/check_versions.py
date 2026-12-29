@@ -38,6 +38,7 @@ def main() -> int:
     ver_rh = os.path.join(root, "src", "common", "version_common.rh")
     manifests = [
         os.path.join(root, "src", "app", "app.manifest"),
+        os.path.join(root, "src", "service", "service.manifest"),
         os.path.join(root, "src", "installer", "installer.manifest"),
         os.path.join(root, "src", "uninstaller", "uninstall.manifest"),
     ]

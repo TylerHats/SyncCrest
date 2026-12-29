@@ -44,7 +44,10 @@ enum CtrlIds : int {
     IDC_PROGRESS = 4009,
     IDC_LBL_PROGRESS = 4010,
     IDC_BTN_INSTALL = 4011,
-    IDC_BTN_CANCEL = 4012
+    IDC_BTN_CANCEL = 4012,
+    IDC_CB_MODE = 4013,
+    IDC_CHK_HEADLESS = 4014,
+    IDC_ED_SERVER_HOST = 4015
 };
 
 template <typename T>
@@ -61,6 +64,15 @@ struct InstallOptions {
     bool launchAfter = true;
     bool writeUserPrefs = false;
     std::wstring installDir;
+
+    // v2.0 role & server deployment switches
+    int operatingMode = 0;         // 0=CSC (default), 1=Enhanced, 2=Server
+    bool serverHeadless = false;
+    std::wstring serverHost;
+    int serverPort = 9443;
+    std::wstring serverToken;
+    int serverAuthMode = 2;        // 0=SSPI, 1=Token, 2=Both
+    bool disableCsc = false;
 
     // Optional HKLM default overrides from silent install switches
     OptValue<int> displayMode;      // 0=Both, 1=Desktop, 2=Tray
@@ -136,8 +148,10 @@ struct CabExtractCtx {
     DWORD cabSize = 0;
     std::wstring destDir;
     DWORD appBytes = 0;
+    DWORD svcBytes = 0;
     DWORD uninstBytes = 0;
     bool gotApp = false;
+    bool gotSvc = false;
     bool gotUninst = false;
     std::wstring err;
 };
@@ -148,6 +162,7 @@ struct FdiHandle {
     size_t pos = 0;
     DWORD written = 0;
     bool isApp = false;
+    bool isSvc = false;
     bool isUninst = false;
 };
 
@@ -277,13 +292,14 @@ FNFDINOTIFY(FdiNotify) {
                 return -1;
             }
             bool isApp = (_stricmp(rawName, "SyncCrest.exe") == 0);
+            bool isSvc = (_stricmp(rawName, "SyncCrestSvc.exe") == 0);
             bool isUninst = (_stricmp(rawName, "Uninstall.exe") == 0);
-            if (!isApp && !isUninst) {
+            if (!isApp && !isSvc && !isUninst) {
                 ctx->err = L"Unexpected file inside installation cabinet.";
                 return -1;
             }
-            std::wstring destPath =
-                ctx->destDir + L"\\" + (isApp ? APP_EXE_NAME : UNINSTALL_EXE_NAME);
+            const wchar_t *destName = isApp ? APP_EXE_NAME : (isSvc ? SVC_EXE_NAME : UNINSTALL_EXE_NAME);
+            std::wstring destPath = ctx->destDir + L"\\" + destName;
             HANDLE hFile = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                        FILE_ATTRIBUTE_NORMAL, nullptr);
             if (hFile == INVALID_HANDLE_VALUE) {
@@ -298,6 +314,7 @@ FNFDINOTIFY(FdiNotify) {
             h->isMem = false;
             h->hFile = hFile;
             h->isApp = isApp;
+            h->isSvc = isSvc;
             h->isUninst = isUninst;
             return reinterpret_cast<INT_PTR>(h);
         }
@@ -314,6 +331,9 @@ FNFDINOTIFY(FdiNotify) {
             if (h->isApp) {
                 ctx->appBytes = h->written;
                 ctx->gotApp = true;
+            } else if (h->isSvc) {
+                ctx->svcBytes = h->written;
+                ctx->gotSvc = true;
             } else if (h->isUninst) {
                 ctx->uninstBytes = h->written;
                 ctx->gotUninst = true;
@@ -372,7 +392,8 @@ bool ExtractCabResourceToDir(int resId, const std::wstring &destDir, DWORD &outA
     FDIDestroy(hfdi);
     g_activeCabCtx = nullptr;
 
-    if (!ok || !ctx.gotApp || !ctx.gotUninst || ctx.appBytes == 0 || ctx.uninstBytes == 0) {
+    if (!ok || !ctx.gotApp || !ctx.gotSvc || !ctx.gotUninst ||
+        ctx.appBytes == 0 || ctx.svcBytes == 0 || ctx.uninstBytes == 0) {
         if (!ctx.err.empty()) {
             outErr = ctx.err;
         } else {
@@ -687,11 +708,59 @@ InstallResult RunInstallation(const InstallOptions &opts, HWND progressHwnd) {
     SetProgressStep(progressHwnd, 74, L"Applying configuration & registering shortcuts...");
     ApplyCliDefaultsToRegistry(opts);
 
+    HKEY modeKey = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_SETTINGS_KEY, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                        KEY_WRITE | KEY_WOW64_64KEY, nullptr, &modeKey, nullptr) == ERROR_SUCCESS) {
+        DWORD m = static_cast<DWORD>(opts.operatingMode);
+        DWORD hl = opts.serverHeadless ? 1u : 0u;
+        DWORD sp = static_cast<DWORD>((std::max)(1, (std::min)(65535, opts.serverPort)));
+        DWORD am = static_cast<DWORD>(opts.serverAuthMode);
+        RegSetValueExW(modeKey, L"OperatingMode", 0, REG_DWORD, reinterpret_cast<const BYTE *>(&m), sizeof(m));
+        RegSetValueExW(modeKey, L"ServerHeadless", 0, REG_DWORD, reinterpret_cast<const BYTE *>(&hl), sizeof(hl));
+        RegSetValueExW(modeKey, L"ServerPort", 0, REG_DWORD, reinterpret_cast<const BYTE *>(&sp), sizeof(sp));
+        RegSetValueExW(modeKey, L"ServerAuthMode", 0, REG_DWORD, reinterpret_cast<const BYTE *>(&am), sizeof(am));
+        if (!opts.serverHost.empty()) {
+            WriteRegStr(modeKey, L"ServerHost", opts.serverHost);
+        }
+        if (!opts.serverToken.empty()) {
+            WriteRegStr(modeKey, L"ServerAuthToken", opts.serverToken);
+        }
+        RegCloseKey(modeKey);
+    }
+
+    std::wstring svcExe = dir + L"\\" + SVC_EXE_NAME;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+    if (scm) {
+        if (opts.operatingMode == 1 || opts.operatingMode == 2) {
+            std::wstring svcCmd = L"\"" + svcExe + L"\"";
+            SC_HANDLE svc = OpenServiceW(scm, SVC_NAME, SERVICE_ALL_ACCESS);
+            if (!svc) {
+                svc = CreateServiceW(scm, SVC_NAME, SVC_DISPLAY_NAME, SERVICE_ALL_ACCESS,
+                                     SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                                     SERVICE_ERROR_NORMAL, svcCmd.c_str(),
+                                     nullptr, nullptr, nullptr, nullptr, nullptr);
+            } else {
+                ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                                     SERVICE_ERROR_NORMAL, svcCmd.c_str(),
+                                     nullptr, nullptr, nullptr, nullptr, nullptr, SVC_DISPLAY_NAME);
+            }
+            if (svc) {
+                StartServiceW(svc, 0, nullptr);
+                CloseServiceHandle(svc);
+            }
+        }
+        CloseServiceHandle(scm);
+    }
+
     HKEY runKey = nullptr;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_RUN_KEY, 0, nullptr, REG_OPTION_NON_VOLATILE,
                         KEY_WRITE | KEY_WOW64_64KEY, nullptr, &runKey, nullptr) == ERROR_SUCCESS) {
-        if (opts.addStartup) {
-            WriteRegStr(runKey, REG_RUN_VALUE, L"\"" + appExe + L"\"");
+        if (opts.addStartup && !(opts.operatingMode == 2 && opts.serverHeadless)) {
+            std::wstring runCmd = L"\"" + appExe + L"\"";
+            if (opts.operatingMode == 2) {
+                runCmd += L" --server-ui";
+            }
+            WriteRegStr(runKey, REG_RUN_VALUE, runCmd);
         } else {
             RegDeleteValueW(runKey, REG_RUN_VALUE);
         }
@@ -1227,6 +1296,35 @@ void ParseInstallerArgs(InstallOptions &opts) {
             } else if (_wcsicmp(v, L"DEFAULT") == 0 || (ParseOnOffValue(v, b) && !b)) {
                 opts.cscAllowMetered = {true, false};
             }
+        } else if (_wcsnicmp(a, L"/MODE=", 6) == 0) {
+            LPCWSTR v = a + 6;
+            if (_wcsicmp(v, L"ENHANCED") == 0) opts.operatingMode = 1;
+            else if (_wcsicmp(v, L"SERVER") == 0) opts.operatingMode = 2;
+            else opts.operatingMode = 0;
+        } else if (_wcsicmp(a, L"/HEADLESS") == 0) {
+            opts.serverHeadless = true;
+        } else if (_wcsicmp(a, L"/DISABLECSC") == 0) {
+            opts.disableCsc = true;
+        } else if (_wcsnicmp(a, L"/SERVER=", 8) == 0) {
+            std::wstring sv = a + 8;
+            size_t colon = sv.rfind(L':');
+            if (colon != std::wstring::npos && colon > 0 && colon + 1 < sv.size()) {
+                opts.serverHost = sv.substr(0, colon);
+                int p = _wtoi(sv.substr(colon + 1).c_str());
+                if (p >= 1 && p <= 65535) opts.serverPort = p;
+            } else {
+                opts.serverHost = sv;
+            }
+        } else if (_wcsnicmp(a, L"/PORT=", 6) == 0) {
+            int p = _wtoi(a + 6);
+            if (p >= 1 && p <= 65535) opts.serverPort = p;
+        } else if (_wcsnicmp(a, L"/TOKEN=", 7) == 0) {
+            opts.serverToken = a + 7;
+        } else if (_wcsnicmp(a, L"/AUTH=", 6) == 0) {
+            LPCWSTR v = a + 6;
+            if (_wcsicmp(v, L"SSPI") == 0) opts.serverAuthMode = 0;
+            else if (_wcsicmp(v, L"TOKEN") == 0) opts.serverAuthMode = 1;
+            else opts.serverAuthMode = 2;
         }
     }
     LocalFree(argv);

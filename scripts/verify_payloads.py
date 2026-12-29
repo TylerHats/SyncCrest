@@ -67,11 +67,12 @@ def extract_pe_rcdata(pe_path: str) -> dict[int, bytes]:
 
 
 def main() -> int:
-    if len(sys.argv) != 4:
-        print(f"Usage: {sys.argv[0]} <installer.exe> <app.exe> <uninstall.exe>")
+    if len(sys.argv) < 4:
+        print(f"Usage: {sys.argv[0]} <installer.exe> <payload1.exe> <payload2.exe> [...]")
         return 2
 
-    installer_exe, app_exe, uninst_exe = sys.argv[1:4]
+    installer_exe = sys.argv[1]
+    expected_exes = sys.argv[2:]
     cabextract = shutil.which("cabextract")
     if not cabextract:
         print("[ERROR] cabextract is required to verify embedded CAB payload.", file=sys.stderr)
@@ -104,7 +105,7 @@ def main() -> int:
             print(f"[ERROR] cabextract failed: {proc.stdout} {proc.stderr}")
             return 1
 
-        for expected_path in (app_exe, uninst_exe):
+        for expected_path in expected_exes:
             base = os.path.basename(expected_path)
             ext_path = os.path.join(out_dir, base)
             if not os.path.isfile(ext_path):

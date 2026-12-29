@@ -12,6 +12,7 @@
 #include "../common/app_info.h"
 #include "../common/csc_helper.h"
 #include "../common/netcache_policy.h"
+#include "../common/rollback_manager.h"
 #include "../common/theme_helper.h"
 #include "settings.h"
 
@@ -363,11 +364,65 @@ LRESULT CALLBACK AdminWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     return 0;
                 }
                 bool modeChanged = (st->work.operatingMode != st->orig.operatingMode);
+                if (modeChanged && st->orig.operatingMode == MODE_ENHANCED) {
+                    int ans = MessageBoxW(
+                        hwnd,
+                        L"You are switching away from Enhanced Client mode.\n\n"
+                        L"Restore any redirected Known Folders (Desktop/Documents/etc.) back to their original pre-SyncCrest paths now?",
+                        L"SyncCrest Mode Switch Rollback", MB_YESNOCANCEL | MB_ICONQUESTION);
+                    if (ans == IDCANCEL) return 0;
+                    if (ans == IDYES) {
+                        RollbackOptions rbOpts;
+                        rbOpts.restoreKnownFolders = true;
+                        rbOpts.reenableCscIfWeDisabled = true;
+                        std::wstring rbErr;
+                        ExecuteEnhancedRollback(rbOpts, nullptr, rbErr);
+                    }
+                }
+                if (modeChanged) {
+                    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+                    if (scm) {
+                        if (st->work.operatingMode == MODE_CSC) {
+                            SC_HANDLE svc = OpenServiceW(scm, SVC_NAME, SERVICE_STOP | SERVICE_CHANGE_CONFIG);
+                            if (svc) {
+                                SERVICE_STATUS ss{};
+                                ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+                                ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_DEMAND_START,
+                                                     SERVICE_NO_CHANGE, nullptr, nullptr, nullptr,
+                                                     nullptr, nullptr, nullptr, nullptr);
+                                CloseServiceHandle(svc);
+                            }
+                        } else {
+                            wchar_t exeBuf[MAX_PATH * 2]{};
+                            GetModuleFileNameW(nullptr, exeBuf, ARRAYSIZE(exeBuf));
+                            std::wstring dir = exeBuf;
+                            size_t sl = dir.find_last_of(L"\\/");
+                            if (sl != std::wstring::npos) dir.resize(sl);
+                            std::wstring svcCmd = L"\"" + dir + L"\\" + SVC_EXE_NAME + L"\"";
+                            SC_HANDLE svc = OpenServiceW(scm, SVC_NAME, SERVICE_ALL_ACCESS);
+                            if (!svc) {
+                                svc = CreateServiceW(scm, SVC_NAME, SVC_DISPLAY_NAME, SERVICE_ALL_ACCESS,
+                                                     SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                                                     SERVICE_ERROR_NORMAL, svcCmd.c_str(),
+                                                     nullptr, nullptr, nullptr, nullptr, nullptr);
+                            } else {
+                                ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
+                                                     SERVICE_ERROR_NORMAL, svcCmd.c_str(),
+                                                     nullptr, nullptr, nullptr, nullptr, nullptr, SVC_DISPLAY_NAME);
+                            }
+                            if (svc) {
+                                StartServiceW(svc, 0, nullptr);
+                                CloseServiceHandle(svc);
+                            }
+                        }
+                        CloseServiceHandle(scm);
+                    }
+                }
                 st->orig = st->work;
                 st->saved = true;
                 if (modeChanged) {
                     MessageBoxW(hwnd,
-                                L"Operating mode saved. Restart SyncCrest (or run the Setup Wizard / Service manager) to apply the new mode.",
+                                L"Operating mode updated. Restart SyncCrest to activate the new mode.",
                                 L"SyncCrest Admin", MB_ICONINFORMATION | MB_OK);
                 }
                 DestroyWindow(hwnd);
