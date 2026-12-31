@@ -61,6 +61,10 @@ def main() -> int:
     for mp in manifests:
         check_pattern(errors, mp, "assemblyIdentity version", rf'<assemblyIdentity\b[^>]*\bversion="{re.escape(ver4)}"', ver4)
 
+    cargo_toml = os.path.join(root, "rust", "Cargo.toml")
+    if os.path.isfile(cargo_toml):
+        check_pattern(errors, cargo_toml, "workspace.package version", rf'^version\s*=\s*"{re.escape(ver)}"\s*$', ver)
+
     if errors:
         for e in errors:
             print(f"[VERSION ERROR] {e}", file=sys.stderr)

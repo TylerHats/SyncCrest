@@ -1,6 +1,6 @@
 #include "server_config.h"
 
-#include "../common/tls_schannel.h"
+#include "../common/crypto_util.h"
 #include "../core/json_lite.h"
 
 #include <knownfolders.h>

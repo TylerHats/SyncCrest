@@ -1,9 +1,10 @@
 #include "enhanced_monitor.h"
 
-#include <algorithm>
-#include <map>
+#include <sddl.h>
 
-#include "../core/tunnel_tuner.h"
+#include "../common/app_info.h"
+#include "../common/svc_ipc.h"
+#include "../core/json_lite.h"
 
 namespace synccrest::enhanced {
 
@@ -29,20 +30,229 @@ std::wstring U8ToW(const std::string &s) {
     return out;
 }
 
-void EnsureDirs(const std::wstring &filePath) {
-    size_t pos = 0;
-    while ((pos = filePath.find(L'\\', pos)) != std::wstring::npos) {
-        if (pos > 2) CreateDirectoryW(filePath.substr(0, pos).c_str(), nullptr);
-        ++pos;
+std::wstring GetCurrentUserSidW() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return L"default";
+    DWORD needed = 0;
+    GetTokenInformation(tok, TokenUser, nullptr, 0, &needed);
+    std::wstring sid = L"default";
+    if (needed > 0) {
+        std::vector<BYTE> buf(needed);
+        if (GetTokenInformation(tok, TokenUser, buf.data(), needed, &needed)) {
+            auto *tu = reinterpret_cast<TOKEN_USER *>(buf.data());
+            LPWSTR sidStr = nullptr;
+            if (ConvertSidToStringSidW(tu->User.Sid, &sidStr) && sidStr) {
+                sid = sidStr;
+                LocalFree(sidStr);
+            }
+        }
     }
+    CloseHandle(tok);
+    return sid;
+}
+
+std::wstring GetSvcExePath() {
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD n = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(ARRAYSIZE(buf)));
+    if (n == 0 || n >= ARRAYSIZE(buf)) return L"";
+    std::wstring dir(buf, n);
+    size_t sl = dir.find_last_of(L"\\/");
+    if (sl != std::wstring::npos) dir.resize(sl);
+    return dir + L"\\" + SVC_EXE_NAME;
+}
+
+bool SendPipeJson(const std::wstring &pipeName, const core::JsonValue &req,
+                  core::JsonValue &outResp, DWORD timeoutMs) {
+    std::string wire = core::SerializeJson(req, false) + "\n";
+
+    HANDLE pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                              OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (pipe == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_PIPE_BUSY) {
+            if (!WaitNamedPipeW(pipeName.c_str(), timeoutMs)) return false;
+            pipe = CreateFileW(pipeName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        }
+        if (pipe == INVALID_HANDLE_VALUE) return false;
+    }
+
+    auto writeAllOv = [&](const char *data, size_t len) -> bool {
+        size_t sent = 0;
+        ULONGLONG start = GetTickCount64();
+        while (sent < len) {
+            ULONGLONG el = GetTickCount64() - start;
+            if (el >= timeoutMs) return false;
+            DWORD rem = static_cast<DWORD>(timeoutMs - el);
+            OVERLAPPED ov{};
+            ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!ov.hEvent) return false;
+            DWORD written = 0;
+            DWORD chunk = static_cast<DWORD>((std::min<size_t>)(len - sent, 65536u));
+            BOOL ok = WriteFile(pipe, data + sent, chunk, &written, &ov);
+            if (!ok) {
+                if (GetLastError() == ERROR_IO_PENDING) {
+                    DWORD w = WaitForSingleObject(ov.hEvent, rem);
+                    if (w != WAIT_OBJECT_0) {
+                        CancelIo(pipe);
+                        DWORD dummy = 0;
+                        GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                        CloseHandle(ov.hEvent);
+                        return false;
+                    }
+                    if (!GetOverlappedResult(pipe, &ov, &written, FALSE)) {
+                        CloseHandle(ov.hEvent);
+                        return false;
+                    }
+                } else {
+                    CloseHandle(ov.hEvent);
+                    return false;
+                }
+            }
+            CloseHandle(ov.hEvent);
+            if (written == 0) return false;
+            sent += written;
+        }
+        return true;
+    };
+
+    if (!writeAllOv(wire.data(), wire.size())) {
+        CloseHandle(pipe);
+        return false;
+    }
+
+    std::string resp;
+    char buf[4096]{};
+    ULONGLONG start = GetTickCount64();
+    while (GetTickCount64() - start < timeoutMs) {
+        DWORD rem = static_cast<DWORD>(timeoutMs - (GetTickCount64() - start));
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ov.hEvent) break;
+        DWORD rd = 0;
+        BOOL ok = ReadFile(pipe, buf, sizeof(buf), &rd, &ov);
+        if (!ok) {
+            if (GetLastError() == ERROR_IO_PENDING) {
+                DWORD w = WaitForSingleObject(ov.hEvent, rem);
+                if (w != WAIT_OBJECT_0) {
+                    CancelIo(pipe);
+                    DWORD dummy = 0;
+                    GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                    CloseHandle(ov.hEvent);
+                    break;
+                }
+                if (!GetOverlappedResult(pipe, &ov, &rd, FALSE)) {
+                    CloseHandle(ov.hEvent);
+                    break;
+                }
+            } else {
+                CloseHandle(ov.hEvent);
+                break;
+            }
+        }
+        CloseHandle(ov.hEvent);
+        if (rd == 0) break;
+        resp.append(buf, rd);
+        size_t nl = resp.find('\n');
+        if (nl != std::string::npos) {
+            resp.resize(nl);
+            break;
+        }
+        if (resp.size() > 2u * 1024u * 1024u) {
+            CloseHandle(pipe);
+            return false;
+        }
+    }
+    CloseHandle(pipe);
+    if (resp.empty()) return false;
+    return core::ParseJson(resp, outResp) && outResp.IsObject();
 }
 
 }  // namespace
 
+bool RunSvcHelperJson(const wchar_t *flag, const core::JsonValue &req,
+                      core::JsonValue &outResp, DWORD timeoutMs) {
+    std::wstring svcExe = GetSvcExePath();
+    if (svcExe.empty() || !flag) return false;
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE inRead = nullptr, inWrite = nullptr;
+    HANDLE outRead = nullptr, outWrite = nullptr;
+    if (!CreatePipe(&inRead, &inWrite, &sa, 0)) return false;
+    if (!CreatePipe(&outRead, &outWrite, &sa, 65536)) {
+        CloseHandle(inRead);
+        CloseHandle(inWrite);
+        return false;
+    }
+    SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = inRead;
+    si.hStdOutput = outWrite;
+    si.hStdError = outWrite;
+
+    std::wstring cmdLine = L"\"" + svcExe + L"\" " + flag;
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(svcExe.c_str(), &cmdLine[0], nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(inRead);
+    CloseHandle(outWrite);
+    if (!ok) {
+        CloseHandle(inWrite);
+        CloseHandle(outRead);
+        return false;
+    }
+
+    std::string wire = core::SerializeJson(req, false) + "\n";
+    DWORD wr = 0;
+    WriteFile(inWrite, wire.data(), static_cast<DWORD>(wire.size()), &wr, nullptr);
+    CloseHandle(inWrite);
+
+    std::string out;
+    char buf[4096]{};
+    DWORD rd = 0;
+    DWORD avail = 0;
+    ULONGLONG startTick = GetTickCount64();
+    bool exited = false;
+    while (true) {
+        while (PeekNamedPipe(outRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            if (!ReadFile(outRead, buf, sizeof(buf), &rd, nullptr) || rd == 0) break;
+            if (out.size() < 1024u * 1024u) {
+                out.append(buf, rd);
+            }
+        }
+        if (exited) break;
+        DWORD w = WaitForSingleObject(pi.hProcess, 50);
+        if (w == WAIT_OBJECT_0) {
+            exited = true;
+            continue;
+        }
+        if (GetTickCount64() - startTick >= timeoutMs) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 500);
+            break;
+        }
+    }
+    CloseHandle(outRead);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    size_t nl = out.find('\n');
+    if (nl != std::string::npos) out.resize(nl);
+    if (out.empty()) return false;
+    return core::ParseJson(out, outResp) && outResp.IsObject();
+}
+
 EnhancedSyncMonitor::EnhancedSyncMonitor() {
     InitializeCriticalSection(&cs_);
     stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    wakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    pipeName_ = LR"(\\.\pipe\SyncCrest\v1\agent-)" + GetCurrentUserSidW();
     snapshot_.operatingMode = MODE_ENHANCED;
     snapshot_.cscEnabled = true;
     snapshot_.cscActive = true;
@@ -53,8 +263,89 @@ EnhancedSyncMonitor::EnhancedSyncMonitor() {
 EnhancedSyncMonitor::~EnhancedSyncMonitor() {
     Stop();
     if (stopEvent_) CloseHandle(stopEvent_);
-    if (wakeEvent_) CloseHandle(wakeEvent_);
     DeleteCriticalSection(&cs_);
+}
+
+bool EnhancedSyncMonitor::EnsureAgentRunning() {
+    core::JsonValue ping = core::JsonValue::MakeObject();
+    ping["cmd"] = "get_snapshot";
+    core::JsonValue resp;
+    if (SendPipeJson(pipeName_, ping, resp, 400)) {
+        return true;
+    }
+
+    std::wstring svcExe = GetSvcExePath();
+    if (svcExe.empty()) return false;
+
+    DWORD myPid = GetCurrentProcessId();
+    std::wstring cmdLine =
+        L"\"" + svcExe + L"\" --user-agent --parent-pid " + std::to_wstring(myPid);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(svcExe.c_str(), &cmdLine[0], nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    if (agentProc_) CloseHandle(agentProc_);
+    agentProc_ = pi.hProcess;
+
+    for (int i = 0; i < 20; ++i) {
+        if (WaitForSingleObject(stopEvent_, 200) == WAIT_OBJECT_0) return false;
+        if (SendPipeJson(pipeName_, ping, resp, 300)) return true;
+    }
+    return false;
+}
+
+bool EnhancedSyncMonitor::SendAgentRequest(const core::JsonValue &req,
+                                           core::JsonValue &outResp,
+                                           DWORD timeoutMs) const {
+    return SendPipeJson(pipeName_, req, outResp, timeoutMs);
+}
+
+void EnhancedSyncMonitor::SendConfigure() {
+    AppSettings cfg;
+    EnterCriticalSection(&cs_);
+    cfg = settings_;
+    LeaveCriticalSection(&cs_);
+
+    core::JsonValue jc = core::JsonValue::MakeObject();
+    jc["server_host"] = WToU8(cfg.admin.serverHost);
+    jc["server_port"] = cfg.admin.serverPort;
+    jc["server_tls_fingerprint"] = WToU8(cfg.admin.serverTlsFingerprint);
+    jc["server_auth_token"] = WToU8(cfg.admin.serverAuthToken);
+    jc["enhanced_root_path"] = WToU8(cfg.enhancedRootPath);
+    jc["poll_seconds"] = cfg.pollSeconds;
+    jc["upload_debounce_seconds"] = cfg.uploadDebounceSeconds;
+    jc["instant_upload_on_edit"] = cfg.instantUploadOnEdit;
+    jc["tunnel_tuning_mode"] = cfg.admin.tunnelTuningMode;
+    jc["manual_chunk_size_kb"] = cfg.admin.manualChunkSizeKb;
+    jc["manual_max_streams"] = cfg.admin.manualMaxStreams;
+    jc["compression_enabled"] = cfg.admin.compressionEnabled;
+
+    core::JsonValue pairs = core::JsonValue::MakeArray();
+    for (const auto &p : cfg.folderPairs) {
+        core::JsonValue jp = core::JsonValue::MakeObject();
+        jp["id"] = WToU8(p.id);
+        jp["label"] = WToU8(p.label);
+        jp["known_folder_id"] = WToU8(p.knownFolderId);
+        jp["remote_share_id"] = WToU8(p.remoteShareId);
+        jp["remote_subpath"] = WToU8(p.remoteSubpath);
+        jp["local_path"] = WToU8(p.localPath);
+        jp["hydration_policy"] = p.hydrationPolicy;
+        jp["enabled"] = p.enabled;
+        pairs.arrayVal.push_back(std::move(jp));
+    }
+    jc["folder_pairs"] = std::move(pairs);
+
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["cmd"] = "configure";
+    req["config"] = std::move(jc);
+    core::JsonValue resp;
+    SendAgentRequest(req, resp, 3000);
 }
 
 bool EnhancedSyncMonitor::Start(HWND notifyHwnd, const AppSettings &initialSettings) {
@@ -65,177 +356,69 @@ bool EnhancedSyncMonitor::Start(HWND notifyHwnd, const AppSettings &initialSetti
     snapshot_.operatingMode = MODE_ENHANCED;
     snapshot_.cscEnabled = true;
     snapshot_.cscActive = true;
-    UpdateTunnelProfileLocked();
     LeaveCriticalSection(&cs_);
 
     ResetEvent(stopEvent_);
-    ResetEvent(wakeEvent_);
-    if (!initialSettings.enhancedRootPath.empty()) {
-        cfApi_.ConnectSyncRoot(
-            initialSettings.enhancedRootPath,
-            [this](const std::string &identityUtf8, uint64_t offset, uint64_t length,
-                   std::vector<uint8_t> &outData) -> bool {
-                size_t nl = identityUtf8.find('\n');
-                if (nl == std::string::npos || !client_.IsConnected()) return false;
-                std::string shareId = identityUtf8.substr(0, nl);
-                std::string relPath = identityUtf8.substr(nl + 1);
-                return client_.FetchChunkBytes(shareId, relPath, offset,
-                                               static_cast<uint32_t>(length), outData);
-            });
-    }
-    workerThread_ = CreateThread(nullptr, 0, WorkerThreadProc, this, 0, nullptr);
-    watchThread_ = CreateThread(nullptr, 0, WatchThreadProc, this, 0, nullptr);
-    return workerThread_ != nullptr;
+    waitThread_ = CreateThread(nullptr, 0, WaitThreadProc, this, 0, nullptr);
+    return waitThread_ != nullptr;
 }
 
 void EnhancedSyncMonitor::Stop() {
     if (stopEvent_) SetEvent(stopEvent_);
-    if (wakeEvent_) SetEvent(wakeEvent_);
-    cfApi_.DisconnectSyncRoot();
-    client_.Disconnect();
-    if (watchThread_) {
-        WaitForSingleObject(watchThread_, 2500);
-        CloseHandle(watchThread_);
-        watchThread_ = nullptr;
+    core::JsonValue sd = core::JsonValue::MakeObject();
+    sd["cmd"] = "shutdown";
+    core::JsonValue resp;
+    SendAgentRequest(sd, resp, 500);
+    if (waitThread_) {
+        WaitForSingleObject(waitThread_, 2500);
+        CloseHandle(waitThread_);
+        waitThread_ = nullptr;
     }
-    if (workerThread_) {
-        WaitForSingleObject(workerThread_, 3500);
-        CloseHandle(workerThread_);
-        workerThread_ = nullptr;
+    if (agentProc_) {
+        CloseHandle(agentProc_);
+        agentProc_ = nullptr;
     }
 }
 
 void EnhancedSyncMonitor::UpdateSettings(const AppSettings &settings) {
-    bool rootChanged = false;
-    std::wstring newRoot;
     EnterCriticalSection(&cs_);
-    rootChanged = (_wcsicmp(settings.enhancedRootPath.c_str(), settings_.enhancedRootPath.c_str()) != 0);
     settings_ = settings;
-    newRoot = settings_.enhancedRootPath;
-    UpdateTunnelProfileLocked();
     LeaveCriticalSection(&cs_);
-    if (rootChanged) {
-        cfApi_.SetRootPath(newRoot);
-        if (!newRoot.empty() && workerThread_) {
-            cfApi_.ConnectSyncRoot(
-                newRoot,
-                [this](const std::string &identityUtf8, uint64_t offset, uint64_t length,
-                       std::vector<uint8_t> &outData) -> bool {
-                    size_t nl = identityUtf8.find('\n');
-                    if (nl == std::string::npos || !client_.IsConnected()) return false;
-                    std::string shareId = identityUtf8.substr(0, nl);
-                    std::string relPath = identityUtf8.substr(nl + 1);
-                    return client_.FetchChunkBytes(shareId, relPath, offset,
-                                                   static_cast<uint32_t>(length), outData);
-                });
-        }
-    }
-    if (wakeEvent_) SetEvent(wakeEvent_);
+    SendConfigure();
 }
 
 void EnhancedSyncMonitor::TriggerManualSync() {
-    manualSyncRequested_.store(true);
-    if (wakeEvent_) SetEvent(wakeEvent_);
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["cmd"] = "trigger_manual_sync";
+    core::JsonValue resp;
+    SendAgentRequest(req, resp, 1500);
 }
 
 void EnhancedSyncMonitor::TriggerTargetedUploadNow() {
-    forceUploadNow_.store(true);
-    if (wakeEvent_) SetEvent(wakeEvent_);
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["cmd"] = "trigger_upload_now";
+    core::JsonValue resp;
+    SendAgentRequest(req, resp, 1500);
 }
 
 void EnhancedSyncMonitor::ResolveConflicts(const std::vector<std::wstring> &paths, int policy) {
-    if (paths.empty()) return;
-    bool needUpload = false;
-    bool needRedownload = false;
-
-    for (const auto &path : paths) {
-        int effPolicy = policy;
-        int64_t remoteMs = 0;
-        EnterCriticalSection(&cs_);
-        auto mtIt = conflictRemoteMtime_.find(path);
-        if (mtIt != conflictRemoteMtime_.end()) {
-            remoteMs = mtIt->second;
-        }
-        LeaveCriticalSection(&cs_);
-
-        if (effPolicy == CONFLICT_KEEP_LATEST) {
-            int64_t localMs = 0;
-            WIN32_FILE_ATTRIBUTE_DATA fad{};
-            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
-                ULARGE_INTEGER uli{};
-                uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
-                uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
-                constexpr uint64_t kEpochDiff = 116444736000000000ULL;
-                if (uli.QuadPart >= kEpochDiff) {
-                    localMs = static_cast<int64_t>((uli.QuadPart - kEpochDiff) / 10000ULL);
-                }
-            }
-            effPolicy = (localMs >= remoteMs) ? CONFLICT_KEEP_LOCAL : CONFLICT_KEEP_REMOTE;
-        }
-
-        if (effPolicy == CONFLICT_KEEP_ALL) {
-            SYSTEMTIME st{};
-            GetLocalTime(&st);
-            wchar_t stamp[32]{};
-            _snwprintf_s(stamp, ARRAYSIZE(stamp), _TRUNCATE,
-                         L"%04u%02u%02u-%02u%02u%02u",
-                         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-            size_t slash = path.find_last_of(L"\\/");
-            size_t dot = path.find_last_of(L'.');
-            std::wstring copyPath;
-            if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash)) {
-                copyPath = path.substr(0, dot) + L" (Conflict copy " + stamp + L")" + path.substr(dot);
-            } else {
-                copyPath = path + L" (Conflict copy " + stamp + L")";
-            }
-            CopyFileW(path.c_str(), copyPath.c_str(), FALSE);
-            effPolicy = CONFLICT_KEEP_REMOTE;
-        }
-
-        EnterCriticalSection(&cs_);
-        if (effPolicy == CONFLICT_KEEP_LOCAL) {
-            dirtyFiles_[path] = 0;
-            forceRedownload_.erase(path);
-            needUpload = true;
-        } else if (effPolicy == CONFLICT_KEEP_REMOTE) {
-            dirtyFiles_.erase(path);
-            forceRedownload_.insert(path);
-            needRedownload = true;
-        }
-        snapshot_.pendingItems.erase(
-            std::remove_if(snapshot_.pendingItems.begin(), snapshot_.pendingItems.end(),
-                           [&](const PendingFileItem &it) {
-                               return _wcsicmp(it.path.c_str(), path.c_str()) == 0;
-                           }),
-            snapshot_.pendingItems.end());
-        conflictRemoteMtime_.erase(path);
-        int remConf = 0;
-        for (const auto &it : snapshot_.pendingItems) {
-            if (it.kind == PendingItemKind::Conflict) ++remConf;
-        }
-        snapshot_.conflictCount = remConf;
-        snapshot_.hasConflicts = (remConf > 0);
-        snapshot_.totalPendingCount = static_cast<int>(snapshot_.pendingItems.size());
-        LeaveCriticalSection(&cs_);
-    }
-
-    if (needUpload) forceUploadNow_.store(true);
-    if (needRedownload) resetCursors_.store(true);
-    PostUiUpdate();
-    if (wakeEvent_) SetEvent(wakeEvent_);
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["cmd"] = "resolve_conflicts";
+    req["policy"] = policy;
+    core::JsonValue arr = core::JsonValue::MakeArray();
+    for (const auto &p : paths) arr.arrayVal.push_back(core::JsonValue(WToU8(p)));
+    req["paths"] = std::move(arr);
+    core::JsonValue resp;
+    SendAgentRequest(req, resp, 2500);
 }
 
 void EnhancedSyncMonitor::SetPaused(bool paused) {
     paused_.store(paused);
-    EnterCriticalSection(&cs_);
-    snapshot_.paused = paused;
-    if (paused) {
-        snapshot_.state = SyncVisualState::Paused;
-        snapshot_.statusText = L"Paused";
-    }
-    LeaveCriticalSection(&cs_);
-    PostUiUpdate();
-    if (!paused && wakeEvent_) SetEvent(wakeEvent_);
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["cmd"] = "set_paused";
+    req["paused"] = paused;
+    core::JsonValue resp;
+    SendAgentRequest(req, resp, 1500);
 }
 
 bool EnhancedSyncMonitor::IsPaused() const {
@@ -245,46 +428,156 @@ bool EnhancedSyncMonitor::IsPaused() const {
 void EnhancedSyncMonitor::OnSystemSuspend() {}
 
 void EnhancedSyncMonitor::OnSystemWake() {
-    if (wakeEvent_) SetEvent(wakeEvent_);
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["cmd"] = "system_wake";
+    core::JsonValue resp;
+    SendAgentRequest(req, resp, 1000);
 }
 
 void EnhancedSyncMonitor::OnSessionUnlock() {
-    if (wakeEvent_) SetEvent(wakeEvent_);
+    OnSystemWake();
 }
 
 void EnhancedSyncMonitor::OnNetworkInterfaceChanged() {
-    if (wakeEvent_) SetEvent(wakeEvent_);
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["cmd"] = "network_changed";
+    core::JsonValue resp;
+    SendAgentRequest(req, resp, 1000);
 }
 
 void EnhancedSyncMonitor::OnTurnBuckleUpdate(const core::TurnBuckleSnapshot &snap) {
-    bool wake = false;
     EnterCriticalSection(&cs_);
-    bool nowConn = snap.IsConnected();
-    if (nowConn && !prevTbConnected_) wake = true;
-    prevTbConnected_ = nowConn;
-    tbSnap_ = snap;
     snapshot_.turnBuckle = snap;
-    UpdateTunnelProfileLocked();
     LeaveCriticalSection(&cs_);
-    if (wake && wakeEvent_) SetEvent(wakeEvent_);
-    PostUiUpdate();
+
+    core::JsonValue tb = core::JsonValue::MakeObject();
+    tb["state"] = core::TurnBuckleStateToString(snap.state);
+    tb["profile_name"] = snap.profileName;
+    tb["transport_mode"] = snap.transportMode;
+    tb["rtt_ms"] = snap.rttMs;
+    tb["is_metered"] = snap.isMetered;
+
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["cmd"] = "turnbuckle_update";
+    req["snapshot"] = std::move(tb);
+    core::JsonValue resp;
+    SendAgentRequest(req, resp, 1000);
 }
 
-void EnhancedSyncMonitor::UpdateTunnelProfileLocked() {
-    core::TunnelMetrics tm;
-    tm.rttMs = snapshot_.lastSmbRttMs >= 0.0 ? snapshot_.lastSmbRttMs : tbSnap_.rttMs;
-    tm.throughputBytesPerSec = snapshot_.transferBytesPerSec;
-    tm.isVpn = tbSnap_.IsConnected();
-    tm.isRelayed = tbSnap_.IsRelayed();
-    tm.isMetered = tbSnap_.isMetered;
+SyncSnapshot EnhancedSyncMonitor::GetSnapshot() const {
+    EnterCriticalSection(&cs_);
+    SyncSnapshot copy = snapshot_;
+    LeaveCriticalSection(&cs_);
+    return copy;
+}
 
-    core::TunnelManualOverrides ov;
-    ov.mode = static_cast<core::TunnelTuningMode>(settings_.admin.tunnelTuningMode);
-    ov.chunkSizeKb = static_cast<uint32_t>(settings_.admin.manualChunkSizeKb);
-    ov.maxConcurrentStreams = static_cast<uint32_t>(settings_.admin.manualMaxStreams);
-    ov.enableCompression = settings_.admin.compressionEnabled;
+std::vector<SyncActivityEntry> EnhancedSyncMonitor::GetActivityLog() const {
+    std::vector<SyncActivityEntry> out;
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["cmd"] = "get_activity_log";
+    core::JsonValue resp;
+    if (!SendAgentRequest(req, resp, 1500)) return out;
+    if (const auto *arr = resp.Get("entries"); arr && arr->IsArray()) {
+        for (const auto &it : arr->arrayVal) {
+            if (!it.IsObject()) continue;
+            SyncActivityEntry e;
+            GetLocalTime(&e.timestamp);
+            e.trigger = U8ToW(it.GetString("trigger"));
+            e.durationMs = static_cast<DWORD>(it.GetInt("duration_ms", 0));
+            e.errorCode = static_cast<DWORD>(it.GetInt("error_code", 0));
+            e.detail = U8ToW(it.GetString("detail"));
+            out.push_back(std::move(e));
+        }
+    }
+    return out;
+}
 
-    snapshot_.activeTunnelProfile = core::ComputeTunnelProfile(tm, ov);
+std::vector<std::wstring> EnhancedSyncMonitor::GetPinnedLocations() const {
+    std::vector<std::wstring> out;
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["cmd"] = "get_pinned_locations";
+    core::JsonValue resp;
+    if (!SendAgentRequest(req, resp, 2000)) return out;
+    if (const auto *arr = resp.Get("paths"); arr && arr->IsArray()) {
+        for (const auto &it : arr->arrayVal) {
+            if (it.IsString()) out.push_back(U8ToW(it.stringVal));
+        }
+    }
+    return out;
+}
+
+bool EnhancedSyncMonitor::UnpinLocation(const std::wstring &path, bool dehydrate) {
+    core::JsonValue req = core::JsonValue::MakeObject();
+    req["cmd"] = "unpin_location";
+    req["path"] = WToU8(path);
+    req["dehydrate"] = dehydrate;
+    core::JsonValue resp;
+    return SendAgentRequest(req, resp, 2500) && resp.GetBool("ok", false);
+}
+
+void EnhancedSyncMonitor::ApplySnapshotJson(const core::JsonValue &j) {
+    EnterCriticalSection(&cs_);
+    lastGen_ = static_cast<uint64_t>(j.GetInt("generation", static_cast<int64_t>(lastGen_)));
+    int vs = static_cast<int>(j.GetInt("visual_state", 4));
+    snapshot_.state = static_cast<SyncVisualState>(vs);
+    snapshot_.leftFill = static_cast<float>(j.GetDouble("left_fill", 0.15));
+    snapshot_.rightFill = static_cast<float>(j.GetDouble("right_fill", 1.0));
+    snapshot_.totalItems = static_cast<int>(j.GetInt("total_items", 0));
+    snapshot_.dirtyCount = static_cast<int>(j.GetInt("dirty_count", 0));
+    snapshot_.sparseCount = static_cast<int>(j.GetInt("sparse_count", 0));
+    snapshot_.conflictCount = static_cast<int>(j.GetInt("conflict_count", 0));
+    snapshot_.totalPendingCount = static_cast<int>(j.GetInt("total_pending_count", 0));
+    snapshot_.localDirtyBytes = j.GetInt("local_dirty_bytes", 0);
+    snapshot_.remoteDirtyBytes = j.GetInt("remote_dirty_bytes", 0);
+    snapshot_.transferBytesPerSec = j.GetDouble("transfer_bytes_per_sec", 0.0);
+    snapshot_.transferEtaSeconds = j.GetDouble("transfer_eta_seconds", -1.0);
+    snapshot_.serverReachable = j.GetBool("server_reachable", false);
+    snapshot_.lastSmbRttMs = j.GetDouble("last_rtt_ms", -1.0);
+    snapshot_.syncRunning = j.GetBool("sync_running", false);
+    snapshot_.paused = j.GetBool("paused", false);
+    snapshot_.hasConflicts = j.GetBool("has_conflicts", false);
+    snapshot_.hasCompletedSync = j.GetBool("has_completed_sync", false);
+    int64_t lastSyncMs = j.GetInt("last_sync_unix_ms", 0);
+    if (lastSyncMs > 0) {
+        constexpr uint64_t kEpochDiff = 116444736000000000ULL;
+        ULARGE_INTEGER uli{};
+        uli.QuadPart = static_cast<uint64_t>(lastSyncMs) * 10000ULL + kEpochDiff;
+        FILETIME ftUtc{};
+        ftUtc.dwLowDateTime = uli.LowPart;
+        ftUtc.dwHighDateTime = uli.HighPart;
+        FILETIME ftLocal{};
+        if (FileTimeToLocalFileTime(&ftUtc, &ftLocal)) {
+            FileTimeToSystemTime(&ftLocal, &snapshot_.lastSyncTime);
+        }
+    }
+    snapshot_.statusText = U8ToW(j.GetString("status_text"));
+    snapshot_.currentSyncFile = U8ToW(j.GetString("current_sync_file"));
+    snapshot_.tooltipText = L"SyncCrest (Enhanced) — " + snapshot_.statusText;
+
+    if (const auto *prof = j.Get("active_profile"); prof && prof->IsObject()) {
+        snapshot_.activeTunnelProfile.chunkSizeBytes =
+            static_cast<uint32_t>(prof->GetInt("chunk_size_bytes", 1024 * 1024));
+        snapshot_.activeTunnelProfile.maxConcurrentStreams =
+            static_cast<uint32_t>(prof->GetInt("max_concurrent_streams", 6));
+        snapshot_.activeTunnelProfile.enableCompression =
+            prof->GetBool("enable_compression", true);
+        snapshot_.activeTunnelProfile.profileLabel = prof->GetString("profile_label");
+    }
+
+    snapshot_.pendingItems.clear();
+    if (const auto *arr = j.Get("pending_items"); arr && arr->IsArray()) {
+        for (const auto &it : arr->arrayVal) {
+            if (!it.IsObject()) continue;
+            PendingFileItem pi;
+            pi.path = U8ToW(it.GetString("path"));
+            pi.kind = static_cast<PendingItemKind>(it.GetInt("kind", 0));
+            pi.bytes = it.GetInt("bytes", 0);
+            pi.detail = U8ToW(it.GetString("detail"));
+            pi.syncState = static_cast<int>(it.GetInt("sync_state", 0));
+            snapshot_.pendingItems.push_back(std::move(pi));
+        }
+    }
+    LeaveCriticalSection(&cs_);
 }
 
 void EnhancedSyncMonitor::PostUiUpdate() {
@@ -293,491 +586,39 @@ void EnhancedSyncMonitor::PostUiUpdate() {
     }
 }
 
-void EnhancedSyncMonitor::RecordActivityLocked(const std::wstring &trigger, DWORD durationMs,
-                                               DWORD err, const std::wstring &detail) {
-    SyncActivityEntry e;
-    GetLocalTime(&e.timestamp);
-    e.trigger = trigger;
-    e.durationMs = durationMs;
-    e.errorCode = err;
-    e.detail = detail;
-    activityLog_.push_back(std::move(e));
-    if (activityLog_.size() > 100) activityLog_.erase(activityLog_.begin());
-}
-
-SyncSnapshot EnhancedSyncMonitor::GetSnapshot() const {
-    EnterCriticalSection(&cs_);
-    SyncSnapshot copy = snapshot_;
-    copy.operatingMode = MODE_ENHANCED;
-    copy.turnBuckle = tbSnap_;
-    copy.monitoredFolderPaths.clear();
-    for (const auto &p : settings_.folderPairs) {
-        if (p.enabled) copy.monitoredFolderPaths.push_back(p.localPath);
-    }
-    LeaveCriticalSection(&cs_);
-    return copy;
-}
-
-std::vector<SyncActivityEntry> EnhancedSyncMonitor::GetActivityLog() const {
-    EnterCriticalSection(&cs_);
-    std::vector<SyncActivityEntry> copy = activityLog_;
-    LeaveCriticalSection(&cs_);
-    return copy;
-}
-
-std::vector<std::wstring> EnhancedSyncMonitor::GetPinnedLocations() const {
-    return cfApi_.GetDeduplicatedPinnedPaths();
-}
-
-bool EnhancedSyncMonitor::UnpinLocation(const std::wstring &path, bool dehydrate) {
-    bool ok = cfApi_.SetPinState(path, false, true);
-    if (ok && dehydrate) {
-        cfApi_.DehydrateFile(path);
-    }
-    return ok;
-}
-
-DWORD WINAPI EnhancedSyncMonitor::WatchThreadProc(LPVOID param) {
-    auto *self = reinterpret_cast<EnhancedSyncMonitor *>(param);
-    if (self) self->RunWatchLoop();
+DWORD WINAPI EnhancedSyncMonitor::WaitThreadProc(LPVOID param) {
+    static_cast<EnhancedSyncMonitor *>(param)->RunWaitLoop();
     return 0;
 }
 
-void EnhancedSyncMonitor::RunWatchLoop() {
-    while (WaitForSingleObject(stopEvent_, 0) != WAIT_OBJECT_0) {
-        std::wstring watchRoot;
+void EnhancedSyncMonitor::RunWaitLoop() {
+    if (!EnsureAgentRunning()) {
         EnterCriticalSection(&cs_);
-        watchRoot = settings_.enhancedRootPath;
-        LeaveCriticalSection(&cs_);
-        if (watchRoot.empty() || GetFileAttributesW(watchRoot.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            if (WaitForSingleObject(stopEvent_, 3000) == WAIT_OBJECT_0) break;
-            continue;
-        }
-
-        HANDLE hDir = CreateFileW(
-            watchRoot.c_str(), FILE_LIST_DIRECTORY,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
-        if (hDir == INVALID_HANDLE_VALUE) {
-            if (WaitForSingleObject(stopEvent_, 3000) == WAIT_OBJECT_0) break;
-            continue;
-        }
-
-        std::vector<BYTE> buf(65536u);
-        OVERLAPPED ov{};
-        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        while (WaitForSingleObject(stopEvent_, 0) != WAIT_OBJECT_0) {
-            ResetEvent(ov.hEvent);
-            DWORD bytes = 0;
-            BOOL ok = ReadDirectoryChangesW(
-                hDir, buf.data(), static_cast<DWORD>(buf.size()), TRUE,
-                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
-                    FILE_NOTIFY_CHANGE_SIZE,
-                &bytes, &ov, nullptr);
-            if (!ok) break;
-            HANDLE waits[2] = {ov.hEvent, stopEvent_};
-            DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-            if (w != WAIT_OBJECT_0) {
-                CancelIo(hDir);
-                DWORD dummy = 0;
-                GetOverlappedResult(hDir, &ov, &dummy, TRUE);
-                break;
-            }
-            if (!GetOverlappedResult(hDir, &ov, &bytes, FALSE) || bytes == 0) continue;
-
-            ULONGLONG nowTick = GetTickCount64();
-            bool anyAdded = false;
-            auto *fni = reinterpret_cast<FILE_NOTIFY_INFORMATION *>(buf.data());
-            while (fni) {
-                std::wstring rel(fni->FileName, fni->FileNameLength / sizeof(wchar_t));
-                if (!ShouldIgnoreWatchFileName(rel)) {
-                    std::wstring full = watchRoot;
-                    if (!full.empty() && full.back() != L'\\') full.push_back(L'\\');
-                    full += rel;
-                    DWORD attr = GetFileAttributesW(full.c_str());
-                    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                        EnterCriticalSection(&cs_);
-                        bool suppress = false;
-                        auto rIt = recentDownloads_.find(full);
-                        if (rIt != recentDownloads_.end()) {
-                            if (nowTick - rIt->second < 4000ULL) {
-                                suppress = true;
-                            } else {
-                                recentDownloads_.erase(rIt);
-                            }
-                        }
-                        if (!suppress) {
-                            dirtyFiles_[full] = nowTick;
-                            snapshot_.dirtyCount = static_cast<int>(dirtyFiles_.size());
-                        }
-                        LeaveCriticalSection(&cs_);
-                        if (!suppress) anyAdded = true;
-                    }
-                }
-                if (fni->NextEntryOffset == 0) break;
-                fni = reinterpret_cast<FILE_NOTIFY_INFORMATION *>(
-                    reinterpret_cast<BYTE *>(fni) + fni->NextEntryOffset);
-            }
-            if (anyAdded && wakeEvent_) SetEvent(wakeEvent_);
-        }
-        if (ov.hEvent) CloseHandle(ov.hEvent);
-        CloseHandle(hDir);
-    }
-}
-
-void EnhancedSyncMonitor::ProcessDirtyUploads(const AppSettings &cfg,
-                                              const core::TunnelProfile &profile,
-                                              bool forceImmediate) {
-    ULONGLONG nowTick = GetTickCount64();
-    ULONGLONG debounceMs = static_cast<ULONGLONG>((std::max)(1, cfg.uploadDebounceSeconds)) * 1000ULL;
-    std::vector<std::wstring> ready;
-
-    EnterCriticalSection(&cs_);
-    for (const auto &kv : dirtyFiles_) {
-        if (forceImmediate || (nowTick - kv.second >= debounceMs)) {
-            ready.push_back(kv.first);
-        }
-    }
-    LeaveCriticalSection(&cs_);
-    if (ready.empty()) return;
-
-    EnterCriticalSection(&cs_);
-    snapshot_.state = SyncVisualState::Uploading;
-    snapshot_.dirtyCount = static_cast<int>(ready.size());
-    snapshot_.statusText = L"Uploading (" + std::to_wstring(ready.size()) + L")";
-    LeaveCriticalSection(&cs_);
-    PostUiUpdate();
-
-    for (const auto &localFile : ready) {
-        if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) break;
-        for (const auto &pair : cfg.folderPairs) {
-            if (!pair.enabled || pair.remoteShareId.empty() || pair.localPath.empty()) continue;
-            size_t plen = pair.localPath.size();
-            bool hasSlash = !pair.localPath.empty() &&
-                            (pair.localPath.back() == L'\\' || pair.localPath.back() == L'/');
-            if (localFile.size() <= plen) continue;
-            if (_wcsnicmp(localFile.c_str(), pair.localPath.c_str(), plen) != 0) continue;
-            if (!hasSlash && localFile[plen] != L'\\' && localFile[plen] != L'/') continue;
-            std::wstring relW = localFile.substr(plen);
-            if (!relW.empty() && relW.front() == L'\\') relW.erase(relW.begin());
-            for (wchar_t &c : relW) if (c == L'\\') c = L'/';
-            std::string remoteRel = WToU8(relW);
-            if (!pair.remoteSubpath.empty()) {
-                std::string sub = WToU8(pair.remoteSubpath);
-                for (char &c : sub) if (c == '\\') c = '/';
-                while (!sub.empty() && sub.back() == '/') sub.pop_back();
-                if (!sub.empty()) remoteRel = sub + "/" + remoteRel;
-            }
-            bool ok = client_.UploadFile(WToU8(pair.remoteShareId), remoteRel,
-                                         localFile, profile, nullptr);
-            if (ok) {
-                cfApi_.MarkInSync(localFile);
-                EnterCriticalSection(&cs_);
-                dirtyFiles_.erase(localFile);
-                snapshot_.dirtyCount = static_cast<int>(dirtyFiles_.size());
-                RecordActivityLocked(L"Uploaded", 0, 0, localFile);
-                LeaveCriticalSection(&cs_);
-            }
-            break;
-        }
-    }
-}
-
-DWORD WINAPI EnhancedSyncMonitor::WorkerThreadProc(LPVOID param) {
-    auto *self = reinterpret_cast<EnhancedSyncMonitor *>(param);
-    if (self) self->RunLoop();
-    return 0;
-}
-
-void EnhancedSyncMonitor::RunLoop() {
-    std::map<std::string, uint64_t> cursors;
-
-    while (WaitForSingleObject(stopEvent_, 0) != WAIT_OBJECT_0) {
-        if (paused_.load()) {
-            HANDLE waits[2] = {stopEvent_, wakeEvent_};
-            if (WaitForMultipleObjects(2, waits, FALSE, 2000) == WAIT_OBJECT_0) break;
-            continue;
-        }
-
-        AppSettings cfg;
-        core::TunnelProfile profile;
-        EnterCriticalSection(&cs_);
-        cfg = settings_;
-        profile = snapshot_.activeTunnelProfile;
-        LeaveCriticalSection(&cs_);
-
-        if (cfg.admin.serverHost.empty()) {
-            EnterCriticalSection(&cs_);
-            snapshot_.state = SyncVisualState::NoShares;
-            snapshot_.statusText = L"Run Setup Wizard";
-            snapshot_.detectedSharesText = L"No Enhanced Server configured";
-            LeaveCriticalSection(&cs_);
-            PostUiUpdate();
-            HANDLE waits[2] = {stopEvent_, wakeEvent_};
-            if (WaitForMultipleObjects(2, waits, FALSE, 5000) == WAIT_OBJECT_0) break;
-            continue;
-        }
-
-        if (!client_.IsConnected()) {
-            std::string err;
-            bool ok = client_.ConnectAndAuthenticate(
-                cfg.admin.serverHost, cfg.admin.serverPort,
-                WToU8(cfg.admin.serverTlsFingerprint),
-                WToU8(cfg.admin.serverAuthToken), err);
-            EnterCriticalSection(&cs_);
-            snapshot_.serverReachable = ok;
-            snapshot_.cscEnabled = true;
-            snapshot_.cscActive = true;
-            if (!ok) {
-                snapshot_.state = SyncVisualState::OfflineWaiting;
-                snapshot_.statusText = (tbSnap_.state == core::TurnBuckleState::Disconnected ||
-                                        tbSnap_.state == core::TurnBuckleState::Reconnecting)
-                                           ? L"Waiting for TurnBuckle VPN"
-                                           : L"Server unreachable";
-                snapshot_.lastSyncErrorText = U8ToW(err);
-                snapshot_.detectedSharesText = cfg.admin.serverHost + L":" +
-                                               std::to_wstring(cfg.admin.serverPort) + L" (offline)";
-            } else {
-                snapshot_.lastSyncErrorText.clear();
-                snapshot_.detectedSharesText = cfg.admin.serverHost + L":" +
-                                               std::to_wstring(cfg.admin.serverPort);
-                RecordActivityLocked(L"Connected", 0, 0, snapshot_.detectedSharesText);
-            }
-            LeaveCriticalSection(&cs_);
-            PostUiUpdate();
-            if (!ok) {
-                HANDLE waits[2] = {stopEvent_, wakeEvent_};
-                if (WaitForMultipleObjects(2, waits, FALSE, 4000) == WAIT_OBJECT_0) break;
-                continue;
-            }
-        }
-
-        double rttMs = -1.0;
-        if (client_.Ping(rttMs)) {
-            EnterCriticalSection(&cs_);
-            snapshot_.lastSmbRttMs = rttMs;
-            snapshot_.serverReachable = true;
-            UpdateTunnelProfileLocked();
-            profile = snapshot_.activeTunnelProfile;
-            LeaveCriticalSection(&cs_);
-        } else {
-            client_.Disconnect();
-            continue;
-        }
-
-        bool didManual = manualSyncRequested_.exchange(false);
-        bool forceUp = forceUploadNow_.exchange(false);
-        if (resetCursors_.exchange(false)) {
-            cursors.clear();
-        }
-        ProcessDirtyUploads(cfg, profile, forceUp);
-        ULONGLONG tStart = GetTickCount64();
-
-        for (const auto &pair : cfg.folderPairs) {
-            if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) break;
-            if (!pair.enabled || pair.remoteShareId.empty() || pair.localPath.empty()) continue;
-
-            std::string shareId = WToU8(pair.remoteShareId);
-            std::string subPrefix = WToU8(pair.remoteSubpath);
-            for (char &c : subPrefix) if (c == '\\') c = '/';
-            while (!subPrefix.empty() && subPrefix.back() == '/') subPrefix.pop_back();
-            std::string subPrefixSlash = subPrefix.empty() ? "" : (subPrefix + "/");
-            std::string cursorKey = pair.id.empty() ? (shareId + "\n" + subPrefix) : WToU8(pair.id);
-
-            std::vector<RemoteDeltaEntry> entries;
-            uint64_t nextCursor = cursors[cursorKey];
-            if (!client_.GetTreeDelta(shareId, cursors[cursorKey], entries, nextCursor)) {
-                client_.Disconnect();
-                break;
-            }
-            cursors[cursorKey] = nextCursor;
-
-            int totalPending = 0;
-            uint64_t totalBytes = 0;
-            for (const auto &e : entries) {
-                if (e.deleted || e.isDir) continue;
-                if (!subPrefix.empty()) {
-                    if (e.relPath.size() <= subPrefixSlash.size() ||
-                        e.relPath.compare(0, subPrefixSlash.size(), subPrefixSlash) != 0) {
-                        continue;
-                    }
-                }
-                ++totalPending;
-                totalBytes += e.size;
-            }
-
-            if (totalPending > 0) {
-                EnterCriticalSection(&cs_);
-                snapshot_.syncRunning = true;
-                snapshot_.sparseCount = totalPending;
-                snapshot_.remoteDirtyBytes = static_cast<int64_t>(totalBytes);
-                snapshot_.state = SyncVisualState::CatchingUp;
-                snapshot_.statusText = L"Syncing (" + std::to_wstring(totalPending) + L")";
-                LeaveCriticalSection(&cs_);
-                PostUiUpdate();
-            }
-
-            int remaining = totalPending;
-            uint64_t remBytes = totalBytes;
-            ULONGLONG rateStart = GetTickCount64();
-            uint64_t xferTotal = 0;
-
-            for (const auto &e : entries) {
-                if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) break;
-                if (e.deleted) continue;
-
-                std::string localRelU8 = e.relPath;
-                if (!subPrefix.empty()) {
-                    if (e.relPath.size() <= subPrefixSlash.size() ||
-                        e.relPath.compare(0, subPrefixSlash.size(), subPrefixSlash) != 0) {
-                        continue;
-                    }
-                    localRelU8 = e.relPath.substr(subPrefixSlash.size());
-                }
-
-                std::wstring relW = U8ToW(localRelU8);
-                for (wchar_t &c : relW) if (c == L'/') c = L'\\';
-                std::wstring fullLocal = pair.localPath;
-                if (!fullLocal.empty() && fullLocal.back() != L'\\') fullLocal.push_back(L'\\');
-                fullLocal += relW;
-
-                if (e.isDir) {
-                    CreateDirectoryW(fullLocal.c_str(), nullptr);
-                    continue;
-                }
-
-                bool forceRedl = false;
-                EnterCriticalSection(&cs_);
-                if (forceRedownload_.erase(fullLocal) > 0) {
-                    forceRedl = true;
-                }
-                LeaveCriticalSection(&cs_);
-
-                WIN32_FILE_ATTRIBUTE_DATA fad{};
-                bool exists = GetFileAttributesExW(fullLocal.c_str(), GetFileExInfoStandard, &fad) != FALSE;
-                bool shouldDownload = forceRedl || !exists;
-                if (!forceRedl && exists && pair.hydrationPolicy == HYDRATE_KEEP_LOCAL) {
-                    ULARGE_INTEGER uli{};
-                    uli.LowPart = fad.ftLastWriteTime.dwLowDateTime;
-                    uli.HighPart = fad.ftLastWriteTime.dwHighDateTime;
-                    constexpr uint64_t kEpochDiff = 116444736000000000ULL;
-                    int64_t localMs = uli.QuadPart >= kEpochDiff
-                                          ? static_cast<int64_t>((uli.QuadPart - kEpochDiff) / 10000ULL)
-                                          : 0;
-                    uint64_t localSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
-                    if (e.mtimeUnixMs > localMs + 2000 || (e.mtimeUnixMs >= localMs && e.size != localSize)) {
-                        EnterCriticalSection(&cs_);
-                        bool isDirty = (dirtyFiles_.find(fullLocal) != dirtyFiles_.end());
-                        if (isDirty) {
-                            conflictRemoteMtime_[fullLocal] = e.mtimeUnixMs;
-                            bool already = false;
-                            for (const auto &it : snapshot_.pendingItems) {
-                                if (it.kind == PendingItemKind::Conflict &&
-                                    _wcsicmp(it.path.c_str(), fullLocal.c_str()) == 0) {
-                                    already = true;
-                                    break;
-                                }
-                            }
-                            if (!already) {
-                                PendingFileItem ci;
-                                ci.path = fullLocal;
-                                ci.kind = PendingItemKind::Conflict;
-                                ci.bytes = static_cast<int64_t>(e.size);
-                                ci.detail = L"Modified Both";
-                                snapshot_.pendingItems.push_back(std::move(ci));
-                            }
-                            int confCount = 0;
-                            for (const auto &it : snapshot_.pendingItems) {
-                                if (it.kind == PendingItemKind::Conflict) ++confCount;
-                            }
-                            snapshot_.conflictCount = confCount;
-                            snapshot_.hasConflicts = (confCount > 0);
-                            snapshot_.totalPendingCount = static_cast<int>(snapshot_.pendingItems.size());
-                        }
-                        LeaveCriticalSection(&cs_);
-                        shouldDownload = !isDirty;
-                    }
-                }
-
-                if (shouldDownload) {
-                    EnsureDirs(fullLocal);
-                    EnterCriticalSection(&cs_);
-                    recentDownloads_[fullLocal] = GetTickCount64();
-                    LeaveCriticalSection(&cs_);
-                    if (pair.hydrationPolicy == HYDRATE_ON_DEMAND && !exists && !forceRedl) {
-                        std::string identity = shareId + "\n" + e.relPath;
-                        cfApi_.CreatePlaceholderFile(pair.localPath, relW, e.size,
-                                                     e.mtimeUnixMs, false, identity);
-                    } else {
-                        client_.DownloadFile(
-                            shareId, e.relPath, fullLocal, e.size, profile,
-                            [&](uint64_t delta, const std::string &) {
-                                xferTotal += delta;
-                                ULONGLONG el = GetTickCount64() - rateStart;
-                                double bps = el > 50 ? (static_cast<double>(xferTotal) * 1000.0 / el) : 0.0;
-                                double eta = bps > 512.0 && remBytes > 0 ? (static_cast<double>(remBytes) / bps) : -1.0;
-                                EnterCriticalSection(&cs_);
-                                snapshot_.transferBytesPerSec = bps;
-                                snapshot_.transferEtaSeconds = eta;
-                                snapshot_.currentSyncFile = fullLocal;
-                                LeaveCriticalSection(&cs_);
-                                PostUiUpdate();
-                            },
-                            e.mtimeUnixMs);
-                    }
-                    EnterCriticalSection(&cs_);
-                    recentDownloads_[fullLocal] = GetTickCount64();
-                    LeaveCriticalSection(&cs_);
-                }
-                if (remaining > 0) --remaining;
-                remBytes = remBytes > e.size ? (remBytes - e.size) : 0;
-                EnterCriticalSection(&cs_);
-                snapshot_.sparseCount = remaining;
-                snapshot_.remoteDirtyBytes = static_cast<int64_t>(remBytes);
-                LeaveCriticalSection(&cs_);
-            }
-
-            if (totalPending > 0 || didManual) {
-                DWORD dur = static_cast<DWORD>(GetTickCount64() - tStart);
-                EnterCriticalSection(&cs_);
-                RecordActivityLocked(didManual ? L"Manual Sync" : L"Delta Sync",
-                                     dur, 0, pair.label.empty() ? pair.remoteShareId : pair.label);
-                LeaveCriticalSection(&cs_);
-            }
-        }
-
-        EnterCriticalSection(&cs_);
-        snapshot_.syncRunning = false;
-        snapshot_.sparseCount = 0;
-        snapshot_.remoteDirtyBytes = 0;
-        snapshot_.transferBytesPerSec = 0.0;
-        snapshot_.transferEtaSeconds = -1.0;
-        snapshot_.leftFill = 1.0f;
-        snapshot_.rightFill = 1.0f;
-        snapshot_.hasCompletedSync = true;
-        GetLocalTime(&snapshot_.lastSyncTime);
-        if (snapshot_.conflictCount > 0) {
-            snapshot_.state = SyncVisualState::Conflict;
-            snapshot_.statusText = cfg.showCount
-                                       ? (L"Conflict (" + std::to_wstring(snapshot_.conflictCount) + L")")
-                                       : L"Sync Conflict";
-        } else if (!dirtyFiles_.empty()) {
-            snapshot_.state = SyncVisualState::Uploading;
-            snapshot_.dirtyCount = static_cast<int>(dirtyFiles_.size());
-            snapshot_.statusText = cfg.showCount
-                                       ? (L"Uploading (" + std::to_wstring(dirtyFiles_.size()) + L")")
-                                       : L"Uploading...";
-        } else {
-            snapshot_.state = SyncVisualState::Synced;
-            snapshot_.statusText = L"Synced";
-        }
+        snapshot_.state = SyncVisualState::OfflineWaiting;
+        snapshot_.statusText = L"Enhanced agent unavailable";
         LeaveCriticalSection(&cs_);
         PostUiUpdate();
+        return;
+    }
 
-        HANDLE waits[2] = {stopEvent_, wakeEvent_};
-        DWORD delay = static_cast<DWORD>((std::max)(2, cfg.pollSeconds) * 1000);
-        if (WaitForMultipleObjects(2, waits, FALSE, delay) == WAIT_OBJECT_0) break;
+    SendConfigure();
+
+    while (WaitForSingleObject(stopEvent_, 0) != WAIT_OBJECT_0) {
+        core::JsonValue req = core::JsonValue::MakeObject();
+        req["cmd"] = "wait_snapshot";
+        req["since_gen"] = static_cast<int64_t>(lastGen_);
+        req["timeout_ms"] = 10000;
+        core::JsonValue resp;
+        if (SendAgentRequest(req, resp, 12000) && resp.GetBool("ok", false)) {
+            if (const auto *snap = resp.Get("snapshot"); snap && snap->IsObject()) {
+                ApplySnapshotJson(*snap);
+                PostUiUpdate();
+            }
+        } else {
+            if (WaitForSingleObject(stopEvent_, 1000) == WAIT_OBJECT_0) break;
+            EnsureAgentRunning();
+            SendConfigure();
+        }
     }
 }
 

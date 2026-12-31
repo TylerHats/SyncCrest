@@ -1,18 +1,17 @@
 #pragma once
 
-#include "sync_client.h"
-#include "cfapi_provider.h"
 #include "../app/sync_backend.h"
 #include "../app/sync_monitor.h"
 
 #include <atomic>
-#include <map>
-#include <set>
 #include <string>
 #include <vector>
 
 namespace synccrest::enhanced {
 
+// Thin C++ IPC proxy implementing ISyncBackend by delegating the Enhanced Client
+// sync engine (QUIC/TLS 1.3, CfApi placeholders, Zstd/LZ4, BLAKE3) to the Rust
+// helper process: `SyncCrestSvc.exe --user-agent --parent-pid <pid>`.
 class EnhancedSyncMonitor : public ISyncBackend {
 public:
     EnhancedSyncMonitor();
@@ -41,37 +40,30 @@ public:
     bool UnpinLocation(const std::wstring &path, bool dehydrate) override;
 
 private:
-    static DWORD WINAPI WorkerThreadProc(LPVOID param);
-    static DWORD WINAPI WatchThreadProc(LPVOID param);
-    void RunLoop();
-    void RunWatchLoop();
-    void ProcessDirtyUploads(const AppSettings &cfg, const core::TunnelProfile &profile, bool forceImmediate);
-    void UpdateTunnelProfileLocked();
+    static DWORD WINAPI WaitThreadProc(LPVOID param);
+    void RunWaitLoop();
+    bool EnsureAgentRunning();
+    bool SendAgentRequest(const core::JsonValue &req, core::JsonValue &outResp,
+                          DWORD timeoutMs = 4000) const;
+    void SendConfigure();
+    void ApplySnapshotJson(const core::JsonValue &j);
     void PostUiUpdate();
-    void RecordActivityLocked(const std::wstring &trigger, DWORD durationMs,
-                              DWORD err, const std::wstring &detail);
 
     HWND notifyHwnd_ = nullptr;
     mutable CRITICAL_SECTION cs_{};
     AppSettings settings_;
     SyncSnapshot snapshot_;
-    core::TurnBuckleSnapshot tbSnap_;
-    std::vector<SyncActivityEntry> activityLog_;
-    std::map<std::wstring, ULONGLONG> dirtyFiles_;       // full local path -> last write tick
-    std::map<std::wstring, ULONGLONG> recentDownloads_;  // self-upload suppression map
-    std::map<std::wstring, int64_t> conflictRemoteMtime_;
-    std::set<std::wstring> forceRedownload_;
-    CfApiProvider cfApi_;
-    SyncClient client_;
+    std::wstring pipeName_;
+    HANDLE agentProc_ = nullptr;
     HANDLE stopEvent_ = nullptr;
-    HANDLE wakeEvent_ = nullptr;
-    HANDLE workerThread_ = nullptr;
-    HANDLE watchThread_ = nullptr;
+    HANDLE waitThread_ = nullptr;
+    uint64_t lastGen_ = 0;
     std::atomic<bool> paused_{false};
-    std::atomic<bool> manualSyncRequested_{false};
-    std::atomic<bool> forceUploadNow_{false};
-    std::atomic<bool> resetCursors_{false};
-    bool prevTbConnected_ = false;
 };
+
+// Helper for Setup Wizard / CLI: invokes `SyncCrestSvc.exe <flag>` passing JSON
+// over stdin (never exposes tokens on command line) and reading JSON from stdout.
+bool RunSvcHelperJson(const wchar_t *flag, const core::JsonValue &req,
+                      core::JsonValue &outResp, DWORD timeoutMs = 10000);
 
 }  // namespace synccrest::enhanced

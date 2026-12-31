@@ -64,7 +64,10 @@ def sign_file(exe_path: str, base_url: str, expected_signer: str = "") -> None:
                 else:
                     raise RuntimeError(f"Expected {basename} in ZIP, found {members}")
 
-            extracted_path = os.path.join(tmpdir, "signed_bin.exe")
+            _, ext = os.path.splitext(target_member)
+            if not ext:
+                _, ext = os.path.splitext(basename)
+            extracted_path = os.path.join(tmpdir, f"signed_bin{ext}")
             with zf.open(target_member, "r") as src, open(extracted_path, "wb") as dst:
                 shutil.copyfileobj(src, dst)
 

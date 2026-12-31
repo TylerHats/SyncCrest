@@ -1,0 +1,22 @@
+[package]
+name = "synccrest-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+blake3 = "1.8"
+hex = "0.4"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+rand = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1.47", features = ["io-util"] }
+zstd = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1.47", features = ["io-util", "macros", "rt"] }

@@ -9,7 +9,7 @@
     <a href="https://github.com/TylerHats/SyncCrest/releases/latest"><img src="https://img.shields.io/github/v/release/TylerHats/SyncCrest?style=flat-square&labelColor=11161F&label=Release&color=10B981&logo=github" alt="Latest release" /></a>
     <img src="https://img.shields.io/badge/WinGet-TylerHats.SyncCrest-0078D4?style=flat-square&labelColor=11161F&logo=windows" alt="WinGet TylerHats.SyncCrest" />
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-38BDF8?style=flat-square&labelColor=11161F&logo=windows" alt="Windows 10/11 x64" />
-    <img src="https://img.shields.io/badge/Native-C%2B%2B17%20%7C%20Win32%20%7C%20CfApi%20%7C%20Schannel-818CF8?style=flat-square&labelColor=11161F" alt="Native C++17" />
+    <img src="https://img.shields.io/badge/Engine-Rust%202024%20%7C%20QUIC%20%7C%20TLS%201.3%20%7C%20C%2B%2B17-818CF8?style=flat-square&labelColor=11161F" alt="Rust 2024 and C++17" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-F59E0B?style=flat-square&labelColor=11161F" alt="License GPL-3.0-or-later" /></a>
   </p>
 </div>
@@ -32,7 +32,7 @@ WinGet installs the default **Standard Client (CSC)** mode, preserving existing 
 | :--- | :--- | :--- |
 | **Standard Client (CSC)** *(Default)* | `/MODE=CSC` | Lightweight desktop & tray sync arc + Shutdown Upload Guard for Windows Offline Files (CSC). |
 | **Enhanced Client** | `/MODE=ENHANCED` | Replaces CSC with OneDrive-style Windows **Cloud Files API (`CfApi`)** placeholders, Known Folder Redirection Setup Wizard, and high-speed streaming from SyncCrest Server. |
-| **SyncCrest Server** | `/MODE=SERVER` *(+ optional `/HEADLESS`)* | Always-on Windows Service hosting shares with opt-in per-share indexing, Schannel TLS 1.2/1.3, SSPI/Token auth, and LZ4 streaming. |
+| **SyncCrest Server** | `/MODE=SERVER` *(+ optional `/HEADLESS`)* | Always-on Rust service (Windows `SyncCrestSvc.exe` or Linux `synccrestd`) hosting shares with opt-in per-share indexing, QUIC + TLS 1.3 (`rustls`), SSPI/Token auth, Zstd/LZ4 compression, and BLAKE3 integrity. |
 
 Operating mode can be changed later in **Administrator Settings...** with pre-change rollback tracking (`rollback_manifest.json`).
 
@@ -83,7 +83,7 @@ Detailed guides live in [`docs/wiki/`](docs/wiki/Home.md):
 ./build.sh
 ```
 
-Requires `x86_64-w64-mingw32-g++`, `x86_64-w64-mingw32-windres`, host `g++`, Python 3 (`pillow`, `pefile`), and `cabextract`. Builds and verifies `dist/SyncCrest.exe`, `dist/SyncCrestSvc.exe`, `dist/Uninstall.exe`, and `dist/SyncCrest-Setup-2.0.0.exe` with zero external runtime dependencies.
+Requires `x86_64-w64-mingw32-g++`, `x86_64-w64-mingw32-windres`, host `g++`, Rust (`cargo` + `cargo-xwin` for `x86_64-pc-windows-msvc`), Python 3 (`pillow`), and `cabextract`. Builds, audits PE32+ headers/imports/resources, and verifies `dist/SyncCrest.exe`, `dist/SyncCrestSvc.exe`, `dist/Uninstall.exe`, `dist/SyncCrest-Setup-2.0.0.exe` (zero external runtime DLLs), and Linux `dist/synccrestd`. Pass `--sign-url <URL>` (or set `SIGN_URL`) to Authenticode-sign all internal EXEs and the final installer.
 
 ---
 

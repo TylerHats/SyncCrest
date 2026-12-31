@@ -41,6 +41,7 @@ fi
 
 COMMON_CXXFLAGS=(
   -std=c++17 -O2 -s -Wall -Wextra -Werror
+  -ffile-prefix-map="$ROOT_DIR=."
   -municode -DUNICODE -D_UNICODE
   -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00
 )
@@ -58,23 +59,22 @@ COMMON_LDFLAGS=(
   -Wl,--minor-os-version,1
 )
 
-echo "=== [1/7] Checking version consistency & running host C++ logic unit tests ==="
+echo "=== [1/7] Checking version consistency & running C++ + Rust tests ==="
 python3 scripts/check_versions.py "$APP_VERSION"
 g++ -std=c++17 -O2 -Wall -Wextra -Werror tests/test_logic.cpp -o "$BUILD_DIR/test_logic"
 "$BUILD_DIR/test_logic"
+cargo test --manifest-path rust/Cargo.toml --workspace
 
 echo "=== [2/7] Generating SyncCrest logo (assets/logo.png) and icon (assets/app.ico) ==="
 python3 scripts/generate_icon.py
 
-echo "=== [3/7] Compiling resources for App, Service, and Uninstaller ==="
+echo "=== [3/7] Compiling resources for App and Uninstaller ==="
 "$WINDRES" -I "$ROOT_DIR/src/app" -I "$ROOT_DIR/src/common" \
   "$ROOT_DIR/src/app/app.rc" -O coff -o "$BUILD_DIR/app_res.o"
-"$WINDRES" -I "$ROOT_DIR/src/service" -I "$ROOT_DIR/src/common" \
-  "$ROOT_DIR/src/service/service.rc" -O coff -o "$BUILD_DIR/service_res.o"
 "$WINDRES" -I "$ROOT_DIR/src/uninstaller" -I "$ROOT_DIR/src/common" \
   "$ROOT_DIR/src/uninstaller/uninstall.rc" -O coff -o "$BUILD_DIR/uninstall_res.o"
 
-echo "=== [4/7] Building SyncCrest.exe, SyncCrestSvc.exe, and Uninstall.exe ==="
+echo "=== [4/7] Building SyncCrest.exe (C++), Uninstall.exe (C++), SyncCrestSvc.exe (Rust), synccrestd (Linux Rust) ==="
 "$CXX" "${COMMON_CXXFLAGS[@]}" \
   src/app/main.cpp \
   src/app/settings.cpp \
@@ -87,31 +87,14 @@ echo "=== [4/7] Building SyncCrest.exe, SyncCrestSvc.exe, and Uninstall.exe ==="
   src/app/update_checker.cpp \
   src/common/turnbuckle_client.cpp \
   src/common/rollback_manager.cpp \
-  src/common/tls_schannel.cpp \
   src/server/server_config.cpp \
   src/server/server_gui.cpp \
-  src/enhanced/cfapi_provider.cpp \
-  src/enhanced/sync_client.cpp \
   src/enhanced/enhanced_monitor.cpp \
   src/enhanced/setup_wizard.cpp \
   "$BUILD_DIR/app_res.o" \
   "${COMMON_LDFLAGS[@]}" \
-  -lgdiplus -lole32 -loleaut32 -lwbemuuid -luuid -lcomctl32 -lcomdlg32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -liphlpapi -lwinhttp -ldwmapi -luxtheme -lcrypt32 -lsecur32 -lbcrypt \
+  -lgdiplus -lole32 -loleaut32 -lwbemuuid -luuid -lcomctl32 -lcomdlg32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lws2_32 -liphlpapi -lwinhttp -ldwmapi -luxtheme -lcrypt32 -lbcrypt \
   -o "$DIST_DIR/SyncCrest.exe"
-
-"$CXX" "${COMMON_CXXFLAGS[@]}" \
-  src/service/service_main.cpp \
-  src/app/settings.cpp \
-  src/common/turnbuckle_client.cpp \
-  src/common/rollback_manager.cpp \
-  src/common/tls_schannel.cpp \
-  src/server/server_config.cpp \
-  src/server/server_indexer.cpp \
-  src/server/sync_server.cpp \
-  "$BUILD_DIR/service_res.o" \
-  "${COMMON_LDFLAGS[@]}" \
-  -lole32 -luuid -lshell32 -ladvapi32 -luser32 -lcrypt32 -lws2_32 -lsecur32 -lbcrypt \
-  -o "$DIST_DIR/SyncCrestSvc.exe"
 
 "$CXX" "${COMMON_CXXFLAGS[@]}" \
   src/uninstaller/uninstall_main.cpp \
@@ -120,6 +103,14 @@ echo "=== [4/7] Building SyncCrest.exe, SyncCrestSvc.exe, and Uninstall.exe ==="
   "${COMMON_LDFLAGS[@]}" \
   -lole32 -luuid -lcomctl32 -lshlwapi -lshell32 -ladvapi32 -luser32 -lgdi32 -ldwmapi -luxtheme \
   -o "$DIST_DIR/Uninstall.exe"
+
+RUSTFLAGS_WIN="--remap-path-prefix=$ROOT_DIR=. --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME=. -C target-feature=+crt-static -C link-arg=/SUBSYSTEM:WINDOWS,6.01 -C link-arg=/HIGHENTROPYVA -C link-arg=/DYNAMICBASE -C link-arg=/NXCOMPAT -C link-arg=/TSAWARE"
+RUSTFLAGS="$RUSTFLAGS_WIN" cargo xwin build --release --manifest-path rust/Cargo.toml \
+  --target x86_64-pc-windows-msvc --bin SyncCrestSvc
+cp -f "$ROOT_DIR/rust/target/x86_64-pc-windows-msvc/release/SyncCrestSvc.exe" "$DIST_DIR/SyncCrestSvc.exe"
+
+cargo build --release --manifest-path rust/Cargo.toml --bin synccrestd
+cp -f "$ROOT_DIR/rust/target/release/synccrestd" "$DIST_DIR/synccrestd"
 
 echo "=== [5/7] Computing PE32+ CheckSums (and signing if SIGN_URL set) ==="
 python3 scripts/fix_pe_checksum.py --fix \
@@ -168,7 +159,7 @@ if [[ "$DO_SIGN" -eq 1 ]]; then
     "$DIST_DIR/$SETUP_EXE"
 fi
 
-echo "=== [7/7] Verifying PE headers, DLL imports, embedded payloads, and signatures ==="
+echo "=== [7/7] Verifying PE headers, AV hygiene, DLL imports, embedded payloads, and signatures ==="
 if [[ "$DO_SIGN" -eq 1 ]]; then
   python3 scripts/fix_pe_checksum.py --verify --require-signed \
     "$DIST_DIR/SyncCrest.exe" \
@@ -199,15 +190,6 @@ if [[ "$DO_SIGN" -eq 1 ]]; then
     osslsigncode verify -in "$exe" || true
   done
 fi
-
-for exe in \
-  "$DIST_DIR/SyncCrest.exe" \
-  "$DIST_DIR/SyncCrestSvc.exe" \
-  "$DIST_DIR/Uninstall.exe" \
-  "$DIST_DIR/$SETUP_EXE"; do
-  echo "--- DLL imports for $(basename "$exe") ---"
-  "$OBJDUMP" -p "$exe" | grep "DLL Name:"
-done
 
 ls -lh "$DIST_DIR"
 echo "BUILD AND VERIFICATION SUCCEEDED!"

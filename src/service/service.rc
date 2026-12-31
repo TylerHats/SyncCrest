@@ -1,6 +1,7 @@
 #include <windows.h>
 #include "../common/version_common.rh"
 
+101 ICON "../../assets/app.ico"
 1 RT_MANIFEST "service.manifest"
 
 VS_VERSION_INFO VERSIONINFO

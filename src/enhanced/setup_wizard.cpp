@@ -1,5 +1,4 @@
-#include "sync_client.h"
-#include "cfapi_provider.h"
+#include "enhanced_monitor.h"
 #include "setup_wizard.h"
 
 #include <commctrl.h>
@@ -14,6 +13,7 @@
 #include "../common/csc_helper.h"
 #include "../common/rollback_manager.h"
 #include "../common/theme_helper.h"
+#include "../core/json_lite.h"
 
 namespace synccrest::enhanced {
 
@@ -46,12 +46,26 @@ enum WizCtrlIds : int {
     IDC_WIZ_CB_SHARE = 7026
 };
 
+struct WizShareSummary {
+    std::string id;
+    std::string name;
+};
+
+struct WizProbeInfo {
+    bool ok = false;
+    std::string version;
+    std::string authMode;
+    std::string tlsFingerprint;
+    std::string transport;
+    std::string error;
+};
+
 struct WizState {
     HFONT uiFont = nullptr;
     HFONT boldFont = nullptr;
     DialogTheme theme;
-    ServerDiscoveryInfo probe;
-    std::vector<ServerShareSummary> shares;
+    WizProbeInfo probe;
+    std::vector<WizShareSummary> shares;
     std::vector<SyncFolderPair> customPairs;
     bool cscWasEnabled = false;
     bool done = false;
@@ -285,27 +299,55 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 GetDlgItemTextW(hwnd, IDC_WIZ_ED_TOKEN, tok, ARRAYSIZE(tok));
                 int port = static_cast<int>(GetDlgItemInt(hwnd, IDC_WIZ_ED_PORT, nullptr, FALSE));
                 if (port <= 0) port = 9443;
-                st->probe = SyncClient::ProbeServerInfo(host, port, 3500);
+
+                int hlen = WideCharToMultiByte(CP_UTF8, 0, host, -1, nullptr, 0, nullptr, nullptr);
+                std::string hostU8(hlen > 1 ? static_cast<size_t>(hlen - 1) : 0, '\0');
+                if (hlen > 1) WideCharToMultiByte(CP_UTF8, 0, host, -1, &hostU8[0], hlen, nullptr, nullptr);
+                int tlen = WideCharToMultiByte(CP_UTF8, 0, tok, -1, nullptr, 0, nullptr, nullptr);
+                std::string tokU8(tlen > 1 ? static_cast<size_t>(tlen - 1) : 0, '\0');
+                if (tlen > 1) WideCharToMultiByte(CP_UTF8, 0, tok, -1, &tokU8[0], tlen, nullptr, nullptr);
+
+                core::JsonValue req = core::JsonValue::MakeObject();
+                req["host"] = hostU8;
+                req["port"] = port;
+                req["token"] = tokU8;
+                core::JsonValue resp;
+                st->probe = WizProbeInfo{};
+                st->shares.clear();
+                if (RunSvcHelperJson(L"--probe-server", req, resp, 8000)) {
+                    st->probe.ok = resp.GetBool("ok", false);
+                    st->probe.version = resp.GetString("version");
+                    st->probe.authMode = resp.GetString("auth_mode");
+                    st->probe.tlsFingerprint = resp.GetString("tls_fingerprint");
+                    st->probe.transport = resp.GetString("transport");
+                    st->probe.error = resp.GetString("error");
+                    if (const auto *arr = resp.Get("shares"); arr && arr->IsArray()) {
+                        for (const auto &it : arr->arrayVal) {
+                            if (!it.IsObject()) continue;
+                            WizShareSummary ss;
+                            ss.id = it.GetString("id");
+                            ss.name = it.GetString("name");
+                            if (!ss.id.empty()) st->shares.push_back(std::move(ss));
+                        }
+                    }
+                } else {
+                    st->probe.error = "Helper SyncCrestSvc.exe unavailable";
+                }
+
                 if (st->probe.ok) {
                     std::wstring msgTxt = L"OK: v" + U8ToWw(st->probe.version) +
+                                          L" | " + U8ToWw(st->probe.transport) +
                                           L" | " + U8ToWw(st->probe.authMode);
                     SetDlgItemTextW(hwnd, IDC_WIZ_LBL_PROBE, msgTxt.c_str());
 
-                    SyncClient cli;
-                    std::string authErr;
-                    int tlen = WideCharToMultiByte(CP_UTF8, 0, tok, -1, nullptr, 0, nullptr, nullptr);
-                    std::string tokU8(tlen > 1 ? static_cast<size_t>(tlen - 1) : 0, '\0');
-                    if (tlen > 1) WideCharToMultiByte(CP_UTF8, 0, tok, -1, &tokU8[0], tlen, nullptr, nullptr);
-                    if (cli.ConnectAndAuthenticate(host, port, st->probe.tlsFingerprint, tokU8, authErr)) {
-                        if (cli.ListShares(st->shares) && !st->shares.empty()) {
-                            HWND cb = GetDlgItem(hwnd, IDC_WIZ_CB_SHARE);
-                            SendMessageW(cb, CB_RESETCONTENT, 0, 0);
-                            for (const auto &sh : st->shares) {
-                                std::wstring label = U8ToWw(sh.name + " (" + sh.id + ")");
-                                SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-                            }
-                            SendMessageW(cb, CB_SETCURSEL, 0, 0);
+                    if (!st->shares.empty()) {
+                        HWND cb = GetDlgItem(hwnd, IDC_WIZ_CB_SHARE);
+                        SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+                        for (const auto &sh : st->shares) {
+                            std::wstring label = U8ToWw(sh.name + " (" + sh.id + ")");
+                            SendMessageW(cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
                         }
+                        SendMessageW(cb, CB_SETCURSEL, 0, 0);
                     }
                 } else {
                     std::wstring err = L"Failed: " + U8ToWw(st->probe.error);
@@ -361,9 +403,22 @@ LRESULT CALLBACK WizWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 std::wstring root = GetDefaultEnhancedRootPath();
                 CreateDirectoryW(root.c_str(), nullptr);
 
-                CfApiProvider cf;
                 std::wstring syncRootId;
-                cf.RegisterSyncRoot(root, L"SyncCrest", syncRootId);
+                {
+                    int rlen = WideCharToMultiByte(CP_UTF8, 0, root.c_str(), static_cast<int>(root.size()),
+                                                   nullptr, 0, nullptr, nullptr);
+                    std::string rootU8(rlen > 0 ? static_cast<size_t>(rlen) : 0, '\0');
+                    if (rlen > 0) WideCharToMultiByte(CP_UTF8, 0, root.c_str(), static_cast<int>(root.size()),
+                                                      &rootU8[0], rlen, nullptr, nullptr);
+                    core::JsonValue regReq = core::JsonValue::MakeObject();
+                    regReq["root_path"] = rootU8;
+                    regReq["display_name"] = "SyncCrest";
+                    core::JsonValue regResp;
+                    if (RunSvcHelperJson(L"--register-root", regReq, regResp, 8000) &&
+                        regResp.GetBool("ok", false)) {
+                        syncRootId = U8ToWw(regResp.GetString("sync_root_id"));
+                    }
+                }
 
                 RollbackManifest existingRb;
                 LoadRollbackManifest(existingRb);
