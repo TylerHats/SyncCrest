@@ -145,7 +145,30 @@ jobs:
           $SubmitArgs = @('submit', './winget-out', '--yes')
           if ($IsDryRun) {
             $SubmitArgs += '--dry-run'
+            Write-Host "==> Running komac $($SubmitArgs -join ' ')"
+            komac @SubmitArgs
+          } else {
+            $Submitted = $false
+            for ($Attempt = 1; $Attempt -le 3; $Attempt++) {
+              Write-Host "==> Syncing fork & submitting (attempt $Attempt/3)..."
+              $PSNativeCommandUseErrorActionPreference = $false
+              komac sync-fork
+              if ($LASTEXITCODE -ne 0) {
+                Write-Warning "komac sync-fork failed (exit $LASTEXITCODE); continuing with submit..."
+              }
+              komac @SubmitArgs
+              $SubmitExit = $LASTEXITCODE
+              $PSNativeCommandUseErrorActionPreference = $true
+              if ($SubmitExit -eq 0) {
+                $Submitted = $true
+                break
+              }
+              if ($Attempt -lt 3) {
+                Write-Warning "komac submit failed (exit $SubmitExit); retrying in 3s..."
+                Start-Sleep -Seconds 3
+              }
+            }
+            if (-not $Submitted) {
+              throw "komac submit failed after 3 attempts."
+            }
           }
-
-          Write-Host "==> Running komac $($SubmitArgs -join ' ')"
-          komac @SubmitArgs
