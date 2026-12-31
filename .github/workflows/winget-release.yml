@@ -88,7 +88,12 @@ jobs:
           $IsDryRun = ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:DRY_RUN_MODE -eq 'true')
           if (-not $IsDryRun) {
             Write-Host "==> Syncing fork with microsoft/winget-pkgs..."
+            $PSNativeCommandUseErrorActionPreference = $false
             komac sync-fork
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "komac sync-fork failed (exit $LASTEXITCODE, likely upstream workflow change without 'workflow' token scope); continuing with komac update/submit..."
+            }
+            $PSNativeCommandUseErrorActionPreference = $true
           }
 
           if (Test-Path './winget-out') {
